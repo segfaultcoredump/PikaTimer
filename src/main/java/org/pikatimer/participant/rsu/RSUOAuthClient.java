@@ -81,7 +81,7 @@ public class RSUOAuthClient {
      * from the FX Application thread) until the user completes the login,
      * an error is returned, or the timeout expires.
      */
-    public static TokenResult login() throws Exception {
+    public static TokenResult login(RSUCaller caller) throws Exception {
 
         if (!isConfigured()) throw new OAuthException("RunSignUp OAuth client ID is not configured");
 
@@ -168,7 +168,7 @@ public class RSUOAuthClient {
             form.put("redirect_uri", RSUConfig.OAUTH_REDIRECT_URI);
             form.put("code_verifier", verifier);
 
-            return tokenRequest(RSUConfig.OAUTH_TOKEN_URL, form, null);
+            return tokenRequest(RSUConfig.OAUTH_TOKEN_URL, form, null, caller);
         } finally {
             server.stop(1);
             logger.debug("RSU OAuth: loopback listener stopped");
@@ -178,7 +178,7 @@ public class RSUOAuthClient {
     /**
      * Exchange a refresh token for a new access token.
      */
-    public static TokenResult refresh(String refreshToken) throws Exception {
+    public static TokenResult refresh(String refreshToken, RSUCaller caller) throws Exception {
         if (refreshToken == null || refreshToken.isBlank()) throw new OAuthException("No refresh token available");
 
         Map<String,String> form = new LinkedHashMap<>();
@@ -188,10 +188,10 @@ public class RSUOAuthClient {
         if (RSUConfig.OAUTH_CLIENT_SECRET != null && !RSUConfig.OAUTH_CLIENT_SECRET.isBlank())
             form.put("client_secret", RSUConfig.OAUTH_CLIENT_SECRET);
 
-        return tokenRequest(RSUConfig.OAUTH_REFRESH_URL, form, refreshToken);
+        return tokenRequest(RSUConfig.OAUTH_REFRESH_URL, form, refreshToken, caller);
     }
 
-    private static TokenResult tokenRequest(String endpoint, Map<String,String> form, String previousRefreshToken) throws Exception {
+    private static TokenResult tokenRequest(String endpoint, Map<String,String> form, String previousRefreshToken, RSUCaller caller) throws Exception {
         StringBuilder body = new StringBuilder();
         form.forEach((k,v) -> {
             if (body.length() > 0) body.append('&');
@@ -200,8 +200,7 @@ public class RSUOAuthClient {
 
         logger.debug("RSU OAuth: token request to {} grant_type={}", endpoint, form.get("grant_type"));
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(endpoint))
+        HttpRequest request = (caller == null ? RSUCaller.NONE : caller).newRequest(endpoint)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .header("Accept", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
@@ -215,7 +214,13 @@ public class RSUOAuthClient {
             String err = "HTTP " + response.statusCode();
             try {
                 JSONObject j = new JSONObject(response.body());
-                err = j.optString("error", err) + (j.has("error_description") ? ": " + j.optString("error_description") : "");
+                if (j.optJSONObject("error") != null) {
+                    // RSU API style error, e.g. invalid API caller credentials
+                    RSUError rsuErr = RSUError.from(response);
+                    if (rsuErr != null) err = rsuErr.userMessage();
+                } else {
+                    err = j.optString("error", err) + (j.has("error_description") ? ": " + j.optString("error_description") : "");
+                }
             } catch (Exception ignored) { }
             throw new OAuthException("RunSignUp token request failed: " + err);
         }
@@ -241,7 +246,7 @@ public class RSUOAuthClient {
      * Best effort lookup of the logged in RSU user's email/name.
      * Returns "" if it can't be determined.
      */
-    public static String lookupUser(String accessToken) {
+    public static String lookupUser(String accessToken, RSUCaller caller) {
         try {
             String[] parts = accessToken.split("\\.");
             if (parts.length < 2) {
@@ -258,9 +263,8 @@ public class RSUOAuthClient {
             logger.debug("RSU OAuth: user id from token: {}", userID);
 
             if (userID != null && userID.matches("^\\d+$")) {
-                String url = "https://runsignup.com/Rest/user/" + userID + "?format=json";
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(url))
+                String url = RSUConfig.API_BASE_URL + "/user/" + userID + "?format=json";
+                HttpRequest request = (caller == null ? RSUCaller.NONE : caller).newRequest(url)
                         .header("Authorization", "Bearer " + accessToken)
                         .build();
                 HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());

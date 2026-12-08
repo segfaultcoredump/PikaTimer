@@ -17,6 +17,7 @@
 package org.pikatimer.participant.rsu;
 
 import org.pikatimer.PikaPreferences;
+import org.pikatimer.Pikatimer;
 import org.pikatimer.event.Event;
 import org.pikatimer.participant.Participant;
 import org.pikatimer.participant.ParticipantDAO;
@@ -64,6 +65,7 @@ import javafx.scene.control.ButtonType;
 import javafx.scene.control.ChoiceBox;
 import javafx.scene.control.ComboBox;
 import javafx.scene.control.Dialog;
+import javafx.scene.control.Hyperlink;
 import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.PasswordField;
@@ -73,6 +75,7 @@ import javafx.scene.control.TableCell;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Pane;
@@ -250,6 +253,10 @@ public class RunSignUpDAO {
                 
                 // default pageSize for RSU Requests
                 Integer pageSize = 1000;
+
+                // The first error RSU returned (if any). If set, we don't
+                // advance the last sync timestamp so the next sync retries.
+                RSUError syncError = null;
                 
                 // For each Event_ID that is not set to "IGNORE", download the participants
                 for (Integer event: rsuConfig.eventToRaceMap.keySet()) {
@@ -270,7 +277,7 @@ public class RunSignUpDAO {
                             do {
 
                                 StringBuilder rsuURL = new StringBuilder();
-                                rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+                                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
                                 rsuURL.append("/participants?format=json&event_id=").append(event);
                                 rsuURL.append("&page=").append(page.toString()).append("&results_per_page=").append(pageSize);
                                 rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
@@ -473,12 +480,16 @@ public class RunSignUpDAO {
                                             }
                                             page++;
                                         } else {
-                                            logger.error("Error in RSU Participant request: {} ", response.body());
-                                            handleAuthFailure();
+                                            RSUError err = RSUError.from(response);
+                                            logger.error("Error in RSU Participant request: {} ", err != null ? err : response.body());
+                                            if (err == null || !err.isCallerError()) handleAuthFailure();
+                                            if (syncError == null && err != null) syncError = err;
                                         }
                                     } else {
-                                        logger.error("Error in RSU response: {} ", response.body());
-                                        if (response.statusCode() == 401 || response.statusCode() == 403) handleAuthFailure();
+                                        RSUError err = RSUError.from(response);
+                                        logger.error("Error in RSU response: {} ", err);
+                                        if (err != null && err.isAuthError()) handleAuthFailure();
+                                        if (syncError == null) syncError = err;
                                     }
                                 } catch (Exception ex) {
                                     logger.error("Exception in HttpClient response: ", ex);
@@ -507,7 +518,7 @@ public class RunSignUpDAO {
                             do {
 
                                 StringBuilder rsuURL = new StringBuilder();
-                                rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+                                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
                                 rsuURL.append("/removed-participants?format=json&event_id=").append(event);
                                 rsuURL.append("&page=").append(page.toString()).append("&results_per_page=").append(pageSize);
                                 rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
@@ -587,12 +598,16 @@ public class RunSignUpDAO {
 
                                             page++;
                                         } else {
-                                            logger.error("Error in RSU Participant request: {} ", response.body());
-                                            handleAuthFailure();
+                                            RSUError err = RSUError.from(response);
+                                            logger.error("Error in RSU Participant request: {} ", err != null ? err : response.body());
+                                            if (err == null || !err.isCallerError()) handleAuthFailure();
+                                            if (syncError == null && err != null) syncError = err;
                                         }
                                     } else {
-                                        logger.error("Error in RSU response: {} ", response.body());
-                                        if (response.statusCode() == 401 || response.statusCode() == 403) handleAuthFailure();
+                                        RSUError err = RSUError.from(response);
+                                        logger.error("Error in RSU response: {} ", err);
+                                        if (err != null && err.isAuthError()) handleAuthFailure();
+                                        if (syncError == null) syncError = err;
                                     }
                                 } catch (Exception ex) {
                                     logger.error("Exception in HttpClient response: ", ex);
@@ -607,28 +622,36 @@ public class RunSignUpDAO {
                 }
 
 
-                updateMessage("Done!");
-                updateProgress(1,1);
+                if (syncError == null) {
+                    updateMessage("Done!");
+                    updateProgress(1,1);
 
-                
-
-                // save lastRunTS
-                rsuConfig.setRSULastSync(lastRunTS);
-                // Save config to DB
-                Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-                s.beginTransaction();
-                s.saveOrUpdate(rsuConfig);
-                s.getTransaction().commit();
+                    // save lastRunTS
+                    rsuConfig.setRSULastSync(lastRunTS);
+                    // Save config to DB
+                    Session s = HibernateUtil.getSessionFactory().getCurrentSession();
+                    s.beginTransaction();
+                    s.saveOrUpdate(rsuConfig);
+                    s.getTransaction().commit();
+                } else {
+                    // Leave the last sync timestamp alone so that the next
+                    // sync picks up anything we missed
+                    logger.error("syncFromRSU: RunSignUp returned an error, not updating the last sync timestamp: {}", syncError);
+                    updateMessage("RunSignUp: " + syncError.userMessage());
+                    updateProgress(0,1);
+                }
                 
                 syncInProgress = false;
                 
-                try {
-                    Thread.sleep(10000);
-                } catch (InterruptedException ex) {
-                    // We don't really care....
-                } finally {
-                    updateMessage("");
-                    updateProgress(0,1);
+                if (syncError == null) {
+                    try {
+                        Thread.sleep(10000);
+                    } catch (InterruptedException ex) {
+                        // We don't really care....
+                    } finally {
+                        updateMessage("");
+                        updateProgress(0,1);
+                    }
                 }
                 
                 Platform.runLater(() -> {
@@ -863,7 +886,7 @@ public class RunSignUpDAO {
             transfersPostData.put("registrations", transfersJSONArray);
             
             StringBuilder rsuURL = new StringBuilder();
-            rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+            rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
             rsuURL.append("/switch-participant-events?format=json");
 
             // log it now before we tack on the key and secret
@@ -927,7 +950,7 @@ public class RunSignUpDAO {
                     }
 
                 } else {
-                    logger.warn("RSU error Response of {} {}",response.statusCode(),response.body());
+                    logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
                     isOK = false;
                     // TODO: Alert Dialog Box
                 }
@@ -1009,7 +1032,7 @@ public class RunSignUpDAO {
                         Participant part = a.get(idx).participant;
 
                         StringBuilder rsuURL = new StringBuilder();
-                        rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+                        rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
                         rsuURL.append("/participants?format=json");
 
                         // log it now before we tack on the key and secret
@@ -1063,7 +1086,7 @@ public class RunSignUpDAO {
                                     isOK = false;
                                 }
                             } else {
-                                logger.warn("RSU error Response of {} {}",response.statusCode(),response.body());
+                                logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
                                 isOK = false;
                             }
                         } catch (Exception ex) {
@@ -1106,7 +1129,7 @@ public class RunSignUpDAO {
 //                if (removesPostData.length()> 0) {
 //                    
 //                    StringBuilder rsuURL = new StringBuilder();
-//                    rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+//                    rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
 //                    rsuURL.append("/delete-participants?format=json");
 //
 //                    // log it now before we tack on the key and secret
@@ -1146,7 +1169,7 @@ public class RunSignUpDAO {
 //
 //                            removedParticipants.add(p);
 //                        } else {
-//                            logger.warn("RSU error Response of {} {}",response.statusCode(),response.body());
+//                            logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
 //                            // TODO: Alert Dialog Box
 //                        }
 //                    } catch (Exception ex) {
@@ -1227,7 +1250,7 @@ public class RunSignUpDAO {
         } else {
             for(Integer event: updatesMap.keySet()){
                 StringBuilder rsuURL = new StringBuilder();
-                rsuURL.append("https://runsignup.com/Rest/race/").append(rsuConfig.rsuRaceID);
+                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
                 rsuURL.append("/participants?format=json");
 
                 // log it now before we tack on the key and secret
@@ -1267,7 +1290,7 @@ public class RunSignUpDAO {
                             noIssues.set(false);
                         }
                     } else {
-                        logger.warn("RSU error Response of {} {}",response.statusCode(),response.body());
+                        logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
                         noIssues.set(false);
                     }
                 } catch (Exception ex) {
@@ -1376,6 +1399,17 @@ public class RunSignUpDAO {
         } else {
             setupData.put("rsuLoginType", pikaPrefs.get("rsuLoginType", ""));
             logger.debug("RSU Wizard: login type '{}' pre-filled from the global preferences", setupData.get("rsuLoginType"));
+        }
+
+        // RSU API caller registration (event DB, then global prefs)
+        if (rsuConf.rsuApiReg != null && !rsuConf.rsuApiReg.isBlank()) {
+            setupData.put("rsuApiReg", rsuConf.rsuApiReg);
+            setupData.put("rsuApiRegSecret", rsuConf.rsuApiRegSecret == null ? "" : rsuConf.rsuApiRegSecret);
+            logger.debug("RSU Wizard: API caller {} pre-filled from the event DB", rsuConf.rsuApiReg);
+        } else {
+            setupData.put("rsuApiReg", pikaPrefs.get("rsuApiReg", ""));
+            setupData.put("rsuApiRegSecret", pikaPrefs.getObfuscated("rsuApiRegSecret"));
+            logger.debug("RSU Wizard: API caller '{}' pre-filled from the global preferences", setupData.get("rsuApiReg"));
         }
 
         // RSU OAuth tokens (event DB only) and username (event DB, then global prefs)
@@ -1501,9 +1535,37 @@ public class RunSignUpDAO {
         GridPane.setHgrow(oauthHBox, Priority.ALWAYS);
         rsuLoginGrid.add(oauthHBox, 1, row++);
 
+        // API caller registration. Required by RSU for every login method
+        // as of Jan 1, 2027 (rsu_api_reg + X-RSU-API-REG-SECRET header)
+        rsuLoginGrid.add(new Label("API Caller Token:"), 0, row);
+        TextField rsuApiRegTextField = createTextField("rsuApiReg");
+        rsuApiRegTextField.setPromptText("<id>.<token>");
+        rsuApiRegTextField.setText(setupData.get("rsuApiReg"));
+        rsuApiRegTextField.setTooltip(new Tooltip("The token from your RunSignUp API caller registration"));
+        GridPane.setHgrow(rsuApiRegTextField, Priority.ALWAYS);
+        rsuLoginGrid.add(rsuApiRegTextField, 1, row++);
+
+        rsuLoginGrid.add(new Label("API Caller Secret:"), 0, row);
+        PasswordField rsuApiRegSecretField = new PasswordField();
+        rsuApiRegSecretField.setText(setupData.get("rsuApiRegSecret"));
+        rsuApiRegSecretField.setTooltip(new Tooltip("The secret from your RunSignUp API caller registration"));
+        GridPane.setHgrow(rsuApiRegSecretField, Priority.ALWAYS);
+        rsuLoginGrid.add(rsuApiRegSecretField, 1, row++);
+
+        Label callerNoteLabel = new Label("Required by RunSignUp as of Jan 1, 2027.");
+        Hyperlink callerRegisterLink = new Hyperlink("Register as an API caller");
+        callerRegisterLink.setOnAction(e -> Pikatimer.getInstance().getHostServices().showDocument("https://runsignup.com/API/Register"));
+        HBox callerNoteHBox = new HBox(callerNoteLabel, callerRegisterLink);
+        callerNoteHBox.setSpacing(4);
+        callerNoteHBox.setAlignment(Pos.CENTER_LEFT);
+        rsuLoginGrid.add(callerNoteHBox, 1, row++);
+
         rsuLoginGrid.add(new Label("Status:"), 0, row);
         Button validateButton = new Button("Validate");
         Label loginSuccessLabel = new Label("Unchecked");
+        // RSU error messages can be long, let them wrap
+        loginSuccessLabel.setWrapText(true);
+        loginSuccessLabel.setMaxWidth(400);
         Pane loginSpring = new Pane();
         HBox.setHgrow(loginSpring, Priority.ALWAYS);
         HBox validateHBox = new HBox(loginSuccessLabel, loginSpring, validateButton);
@@ -1539,6 +1601,14 @@ public class RunSignUpDAO {
         rsuPasswordTextField.textProperty().addListener((observable, oldValue, newValue) -> {
             pane1OkayToGo.setValue(false);
         });
+        rsuApiRegTextField.textProperty().addListener((observable, oldValue, newValue) -> {
+            pane1OkayToGo.setValue(false);
+            loginSuccessLabel.setText("Unchecked");
+        });
+        rsuApiRegSecretField.textProperty().addListener((observable, oldValue, newValue) -> {
+            pane1OkayToGo.setValue(false);
+            loginSuccessLabel.setText("Unchecked");
+        });
 
         oauthLoginButton.setOnAction((e) -> {
             logger.debug("RSU Wizard: starting OAuth browser login");
@@ -1547,16 +1617,21 @@ public class RunSignUpDAO {
             validateButton.setDisable(true);
             loginSuccessLabel.setText("Waiting for the RunSignUp login in your browser...");
 
+            // grab the caller credentials on the FX thread
+            setupData.put("rsuApiReg", rsuApiRegTextField.getText().trim());
+            setupData.put("rsuApiRegSecret", rsuApiRegSecretField.getText().trim());
+            RSUCaller caller = wizardCaller(setupData);
+
             Task<Map<String,String>> oauthTask = new Task<>() {
                 @Override
                 protected Map<String,String> call() throws Exception {
-                    RSUOAuthClient.TokenResult tokens = RSUOAuthClient.login();
+                    RSUOAuthClient.TokenResult tokens = RSUOAuthClient.login(caller);
                     Map<String,String> result = new HashMap<>();
                     result.put("rsuAccessToken", tokens.accessToken());
                     result.put("rsuRefreshToken", tokens.refreshToken() == null ? "" : tokens.refreshToken());
                     result.put("rsuTokenExpires", Long.toString(tokens.expiresAtEpoch()));
-                    result.put("rsuOAuthUser", RSUOAuthClient.lookupUser(tokens.accessToken()));
-                    String check = checkRSULogin(new RSUAuth(RSUConfig.LOGIN_OAUTH, null, null, tokens.accessToken(), null, null), setupData.get("eventDate"));
+                    result.put("rsuOAuthUser", RSUOAuthClient.lookupUser(tokens.accessToken(), caller));
+                    String check = checkRSULogin(new RSUAuth(RSUConfig.LOGIN_OAUTH, null, null, tokens.accessToken(), null, null, caller), setupData.get("eventDate"));
                     if (check != null) result.put("error", check);
                     return result;
                 }
@@ -1597,6 +1672,11 @@ public class RunSignUpDAO {
             logger.debug("RSU Wizard: validating login method {}", selected);
             pane1OkayToGo.setValue(false);
 
+            setupData.put("rsuApiReg", rsuApiRegTextField.getText().trim());
+            setupData.put("rsuApiRegSecret", rsuApiRegSecretField.getText().trim());
+            RSUCaller caller = wizardCaller(setupData);
+            logger.debug("RSU Wizard: validating with {}", caller);
+
             if (loginOAuthLabel.equals(selected)) {
                 // Validate using the existing tokens (refreshing them if needed)
                 if (!setupData.containsKey("rsuRefreshToken") || setupData.get("rsuRefreshToken").isBlank()) {
@@ -1610,7 +1690,7 @@ public class RunSignUpDAO {
                 if (remaining < 86400 || setupData.getOrDefault("rsuAccessToken", "").isBlank()) {
                     try {
                         logger.debug("RSU Wizard: refreshing OAuth access token");
-                        RSUOAuthClient.TokenResult t = RSUOAuthClient.refresh(setupData.get("rsuRefreshToken"));
+                        RSUOAuthClient.TokenResult t = RSUOAuthClient.refresh(setupData.get("rsuRefreshToken"), caller);
                         setupData.put("rsuAccessToken", t.accessToken());
                         setupData.put("rsuRefreshToken", t.refreshToken());
                         setupData.put("rsuTokenExpires", Long.toString(t.expiresAtEpoch()));
@@ -1623,7 +1703,7 @@ public class RunSignUpDAO {
                         return;
                     }
                 }
-                String check = checkRSULogin(new RSUAuth(RSUConfig.LOGIN_OAUTH, null, null, setupData.get("rsuAccessToken"), null, null), setupData.get("eventDate"));
+                String check = checkRSULogin(new RSUAuth(RSUConfig.LOGIN_OAUTH, null, null, setupData.get("rsuAccessToken"), null, null, caller), setupData.get("eventDate"));
                 if (check == null) {
                     setupData.put("rsuLoginType", RSUConfig.LOGIN_OAUTH);
                     loginSuccessLabel.setText("Valid");
@@ -1637,7 +1717,7 @@ public class RunSignUpDAO {
                 // so we will just make a call to /Rest/races/ and
                 // see how many we get back
                 String type = loginV1Label.equals(selected) ? RSUConfig.LOGIN_API_V1 : RSUConfig.LOGIN_API_V2;
-                RSUAuth auth = new RSUAuth(type, rsuUsernameTextField.getText(), rsuPasswordTextField.getText(), null, null, null);
+                RSUAuth auth = new RSUAuth(type, rsuUsernameTextField.getText(), rsuPasswordTextField.getText(), null, null, null, caller);
                 String check = checkRSULogin(auth, setupData.get("eventDate"));
                 if (check == null) {
                     pane1OkayToGo.setValue(true);
@@ -1728,12 +1808,12 @@ public class RunSignUpDAO {
                 raceList.clear();
 
                 // get the list of from RSU
-                // https://runsignup.com/Rest/races?
+                // https://api.runsignup.com/rest/races?
                 // tmp_key=KEY&tmp_secret=SECRET
                 // &format=json&include_event_days=F&page=1&results_per_page=50&sort=name+ASC
                 // &start_date=2024-05-27&end_date=2024-05-27
                 StringBuilder requestURL = new StringBuilder();
-                requestURL.append("https://runsignup.com/Rest/races");
+                requestURL.append(RSUConfig.API_BASE_URL).append("/races");
                 requestURL.append("?format=json").append("&include_event_days=T");
                 if (isAPIKeyLogin(setupData.get("rsuLoginType"))) requestURL.append("&only_partner_races=T");
                 requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
@@ -1901,7 +1981,7 @@ public class RunSignUpDAO {
                 eventList.clear();
 
                 StringBuilder requestURL = new StringBuilder();
-                requestURL.append("https://runsignup.com/Rest/race/");
+                requestURL.append(RSUConfig.API_BASE_URL).append("/race/");
                 requestURL.append(setupData.get("race_id"));
                 requestURL.append("?format=json").append("&future_events_only=F&most_recent_events_only=F");
                 requestURL.append("&race_event_days_id=").append(setupData.get("race_event_days_id"));
@@ -2276,7 +2356,7 @@ public class RunSignUpDAO {
 
                 if (logger.isDebugEnabled()) {
                     Map<String,String> masked = new HashMap<>(setupData);
-                    for (String k : List.of("rsuSecret", "rsuAccessToken", "rsuRefreshToken", "rsuTempKey", "rsuTempSecret")) {
+                    for (String k : List.of("rsuSecret", "rsuApiRegSecret", "rsuAccessToken", "rsuRefreshToken", "rsuTempKey", "rsuTempSecret")) {
                         if (masked.containsKey(k)) masked.put(k, RSUOAuthClient.mask(masked.get(k)));
                     }
                     logger.debug("setupData: {} ", masked);
@@ -2284,6 +2364,14 @@ public class RunSignUpDAO {
 
                 String loginType = setupData.get("rsuLoginType");
                 rsuConf.rsuLoginType = loginType;
+
+                // API caller registration: save to the event DB and the global
+                // prefs (so it is pre-filled for the next event)
+                rsuConf.rsuApiReg = setupData.getOrDefault("rsuApiReg", "");
+                rsuConf.rsuApiRegSecret = setupData.getOrDefault("rsuApiRegSecret", "");
+                pikaPrefs.set("rsuApiReg", rsuConf.rsuApiReg);
+                pikaPrefs.setObfuscated("rsuApiRegSecret", rsuConf.rsuApiRegSecret);
+                logger.debug("RSU Wizard: saved API caller {} to the event DB and global prefs", RSUCaller.of(rsuConf.rsuApiReg, rsuConf.rsuApiRegSecret));
 
                 if (RSUConfig.LOGIN_OAUTH.equals(loginType)) {
                     // Save the login type and RSU username to the global prefs (tokens stay in the event DB)
@@ -2373,7 +2461,7 @@ public class RunSignUpDAO {
     ////////////////////////////////////////////////////////////////////////
 
     // Credentials for a single RSU request
-    record RSUAuth(String type, String key, String secret, String accessToken, String tempKey, String tempSecret) { }
+    record RSUAuth(String type, String key, String secret, String accessToken, String tempKey, String tempSecret, RSUCaller caller) { }
 
     private long lastForcedRefresh = 0L;
     private boolean reauthAlertShown = false;
@@ -2394,7 +2482,21 @@ public class RunSignUpDAO {
         } else if (RSUConfig.LOGIN_PASSWORD.equals(type)) {
             updateRSUKeys();
         }
-        return new RSUAuth(type, rsuConfig.rsuKey, rsuConfig.rsuSecret, rsuConfig.rsuAccessToken, rsuConfig.rsuTempKey, rsuConfig.rsuTempSecret);
+        return new RSUAuth(type, rsuConfig.rsuKey, rsuConfig.rsuSecret, rsuConfig.rsuAccessToken, rsuConfig.rsuTempKey, rsuConfig.rsuTempSecret, configCaller());
+    }
+
+    /**
+     * API caller registration from the saved RSUConfig
+     */
+    private RSUCaller configCaller() {
+        return RSUCaller.of(rsuConfig.rsuApiReg, rsuConfig.rsuApiRegSecret);
+    }
+
+    /**
+     * API caller registration from the in-progress setup wizard data
+     */
+    private static RSUCaller wizardCaller(Map<String,String> setupData) {
+        return RSUCaller.of(setupData.get("rsuApiReg"), setupData.get("rsuApiRegSecret"));
     }
 
     /**
@@ -2402,7 +2504,7 @@ public class RunSignUpDAO {
      */
     private RSUAuth wizardAuth(Map<String,String> setupData) {
         return new RSUAuth(setupData.get("rsuLoginType"), setupData.get("rsuKey"), setupData.get("rsuSecret"),
-                setupData.get("rsuAccessToken"), setupData.get("rsuTempKey"), setupData.get("rsuTempSecret"));
+                setupData.get("rsuAccessToken"), setupData.get("rsuTempKey"), setupData.get("rsuTempSecret"), wizardCaller(setupData));
     }
 
     /**
@@ -2439,6 +2541,12 @@ public class RunSignUpDAO {
                 logger.debug("RSU request auth: v1 API key/secret");
             }
         }
+
+        // API caller registration (required by RSU as of Jan 1, 2027)
+        RSUCaller caller = auth.caller() == null ? RSUCaller.NONE : auth.caller();
+        caller.apply(url, builder);
+        if (caller.hasReg()) logURL += (logURL.indexOf('?') >= 0 ? "&" : "?") + "rsu_api_reg=" + caller.reg();
+        logger.debug("RSU request caller: rsu_api_reg={} X-RSU-API-REG-SECRET={}", caller.hasReg() ? caller.reg() : "(none)", RSUOAuthClient.mask(caller.secret()));
         logger.debug("RSU request URL: {}", logURL);
 
         return builder.uri(URI.create(url.toString()));
@@ -2470,7 +2578,7 @@ public class RunSignUpDAO {
 
         logger.debug("RSU OAuth: refreshing access token (force={})", force);
         try {
-            RSUOAuthClient.TokenResult t = RSUOAuthClient.refresh(rsuConfig.rsuRefreshToken);
+            RSUOAuthClient.TokenResult t = RSUOAuthClient.refresh(rsuConfig.rsuRefreshToken, configCaller());
             rsuConfig.rsuAccessToken = t.accessToken();
             rsuConfig.rsuRefreshToken = t.refreshToken();
             rsuConfig.rsuTokenExpires = t.expiresAtEpoch();
@@ -2528,7 +2636,7 @@ public class RunSignUpDAO {
      */
     private String checkRSULogin(RSUAuth auth, String eventDate) {
         StringBuilder requestURL = new StringBuilder();
-        requestURL.append("https://runsignup.com/Rest/races");
+        requestURL.append(RSUConfig.API_BASE_URL).append("/races");
         requestURL.append("?format=json").append("&include_event_days=T");
         if (isAPIKeyLogin(auth.type())) requestURL.append("&only_partner_races=T");
         requestURL.append("&page=1&results_per_page=50&sort=name+ASC");
@@ -2539,9 +2647,15 @@ public class RunSignUpDAO {
         try {
             HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
             logger.debug("RSU login check response status {}: {}", response.statusCode(), response.body());
-            if (response.statusCode() != 200) {
-                logger.error("Error in RSU Login: {} ", response.body());
-                return (response.statusCode() == 401 || response.statusCode() == 403) ? "Invalid credentials" : "Error in connecting to RunSignUp";
+
+            // RSU returns errors either as an HTTP error (e.g. a 400 for
+            // invalid API caller credentials) or as an "error" object in a
+            // 200 response (e.g. key authentication failed). Report what
+            // RSU tells us so the user knows which credentials to fix.
+            RSUError rsuError = RSUError.from(response);
+            if (rsuError != null) {
+                logger.error("Error in RSU Login: {}", rsuError);
+                return rsuError.userMessage();
             }
             JSONObject rsuResponse = new JSONObject(response.body());
             if (!rsuResponse.has("races")) {
@@ -2569,8 +2683,7 @@ public class RunSignUpDAO {
         postData.append(URLEncoder.encode(rsuConfig.rsuKey, StandardCharsets.UTF_8));
         postData.append("&password=");
         postData.append(URLEncoder.encode(rsuConfig.rsuSecret, StandardCharsets.UTF_8));
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("https://runsignup.com/Rest/login?format=json&supports_nb=T"))
+        HttpRequest request = configCaller().newRequest(RSUConfig.API_BASE_URL + "/login?format=json&supports_nb=T")
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .POST(HttpRequest.BodyPublishers.ofString(postData.toString()))
                 .build();
@@ -2590,10 +2703,10 @@ public class RunSignUpDAO {
                     rsuConfig.rsuTempTimestamp = Instant.now().getEpochSecond();
                     logger.debug(" RSU Temp Key/Secret: {} / {}", rsuResponse.get("tmp_key"), rsuResponse.get("tmp_secret"));
                 } else {
-                    logger.error("Error in RSU Login: {} ", response.body());
+                    logger.error("Error in RSU Login: {} ", RSUError.from(response));
                 }
             } else {
-                logger.error("Error in RSU Login: {} ", response.body());
+                logger.error("Error in RSU Login: {} ", RSUError.from(response));
             }
         } catch (Exception ex) {
             logger.error("Exception in HttpClient response: ", ex);

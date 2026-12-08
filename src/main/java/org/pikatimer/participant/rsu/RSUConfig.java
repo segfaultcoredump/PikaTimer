@@ -60,6 +60,10 @@ public class RSUConfig {
     public static final String OAUTH_REFRESH_URL = "https://api.runsignup.com/rest/v2/auth/refresh-token.json";
     public static final String OAUTH_SCOPE = "rsu_api_read rsu_api_write";
 
+    // REST API base URL. As of Jan 1, 2027 RSU only accepts API calls on the
+    // api.runsignup.com host (see https://runsignup.com/API/ChangeLog)
+    public static final String API_BASE_URL = "https://api.runsignup.com/rest";
+
     // Login Types (persisted in the rsuLoginType column)
     public static final String LOGIN_API_V1 = "API";        // legacy api_key / api_secret
     public static final String LOGIN_API_V2 = "API_V2";     // rsu_api_key + X-RSU-API-SECRET header
@@ -80,6 +84,10 @@ public class RSUConfig {
     String rsuRefreshToken;
     Long rsuTokenExpires = 0L;
     String rsuOAuthUser;
+
+    // API caller registration (rsu_api_reg + X-RSU-API-REG-SECRET header)
+    String rsuApiReg;
+    String rsuApiRegSecret;
 
     Integer rsuRaceID;
     
@@ -168,6 +176,22 @@ public class RSUConfig {
     }
     public void setRSUOAuthUser(String u) {
         this.rsuOAuthUser = u;
+    }
+
+    @Column(name="rsuApiReg")
+    public String getRSUApiReg() {
+        return rsuApiReg;
+    }
+    public void setRSUApiReg(String r) {
+        this.rsuApiReg = r;
+    }
+
+    @Column(name="rsuApiRegSecret")
+    public String getRSUApiRegSecret() {
+        return rsuApiRegSecret;
+    }
+    public void setRSUApiRegSecret(String s) {
+        this.rsuApiRegSecret = s;
     }
 
     @Column(name="rsuRaceID")

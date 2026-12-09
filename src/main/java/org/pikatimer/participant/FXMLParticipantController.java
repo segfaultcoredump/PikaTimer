@@ -257,11 +257,7 @@ public class FXMLParticipantController  {
                     ResultsDAO.getInstance().reprocessAllCRs();
 
                     if (rsuDAO.isSetup().get() ) {
-                        Thread.ofVirtual().start(() -> {
-                            swapMe.get(0).setRegSyncNeeded(Boolean.TRUE);
-                            swapMe.get(1).setRegSyncNeeded(Boolean.TRUE);
-                            rsuDAO.syncToRSU();
-                        });
+                        rsuDAO.requestPush();
                     }
                 }
 		
@@ -733,9 +729,7 @@ public class FXMLParticipantController  {
             participantDAO.addParticipant(p);
             
             if (rsuDAO.isSetup().get() ) {
-                Thread.ofVirtual().start(() -> {
-                    rsuDAO.syncToRSU();
-                });
+                rsuDAO.requestPush();
             }
             
             resetForm();
@@ -820,7 +814,7 @@ public class FXMLParticipantController  {
     // One background push to RSU for all of the pending changes
     private void syncToRSUInBackground() {
         if (rsuDAO.isSetup().get()) {
-            Thread.ofVirtual().start(() -> rsuDAO.syncToRSU());
+            rsuDAO.requestPush();
         }
     }
 
@@ -1029,9 +1023,7 @@ public class FXMLParticipantController  {
                 ResultsDAO.getInstance().reprocessAllCRs();
 
                 if (rsuDAO.isSetup().get() ) {
-                    Thread.ofVirtual().start(() -> {
-                        rsuDAO.syncToRSU();
-                    });
+                    rsuDAO.requestPush();
                 }
             
             // reset the fields

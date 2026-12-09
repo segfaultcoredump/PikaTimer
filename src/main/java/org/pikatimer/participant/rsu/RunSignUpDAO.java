@@ -29,7 +29,6 @@ import org.pikatimer.util.StringCapitalizationNormalizer;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -47,7 +46,18 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.locks.ReentrantLock;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
+import java.util.stream.Collectors;
+import javafx.animation.PauseTransition;
 import javafx.application.Platform;
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.SimpleBooleanProperty;
@@ -120,7 +130,17 @@ public class RunSignUpDAO {
     private final ParticipantDAO partDAO = ParticipantDAO.getInstance();
     private final RaceDAO raceDAO = RaceDAO.getInstance();
     
-    Boolean syncInProgress = false;
+    // All RSU sync work (pushes and pulls) runs one task at a time on this
+    // worker so that a push and a pull never overlap.
+    private final ExecutorService syncExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "RSU-Sync");
+        t.setDaemon(true);
+        return t;
+    });
+    // A push is queued but has not started yet
+    private final AtomicBoolean pushQueued = new AtomicBoolean(false);
+    // A pull is queued or running
+    private final AtomicBoolean pullActive = new AtomicBoolean(false);
 
 
     private static class SingletonHolder {
@@ -144,7 +164,7 @@ public class RunSignUpDAO {
     }
     
     public Boolean syncInProgress(){
-        return syncInProgress;
+        return pullActive.get();
     }
 
     private RSUConfig getRSUConfig() {
@@ -182,31 +202,21 @@ public class RunSignUpDAO {
         return rsuConfig;
     }
     
+    /**
+     * Push any pending local changes to RSU and then pull the changes made
+     * in RSU. Runs on the RSU sync worker. Ignored if a pull is already
+     * queued or running.
+     */
     public void syncWithRSU(ProgressBar progressBar, Label progressLabel){
-        
-        if (syncInProgress) return; 
-         
-        // We don't want to block the JavaFX thread, so we dump this into a task. 
-        
-        Task rsuSyncTask = new Task<Void>() {
-            @Override
-            protected Void call() {
-                Boolean okToGo = true; 
-                okToGo = syncToRSU();
-                if (okToGo) syncFromRSU(progressBar,progressLabel);
-            
-                return null;
-            }
-        };
-
-        Thread resync = new Thread(rsuSyncTask);
-        
-        resync.setDaemon(true);
-        resync.start();
+        submitPull(progressBar, progressLabel, true);
     }
 
     public void syncFromRSU(ProgressBar progressBar, Label progressLabel) {
-        logger.debug("RunSignUpDAO::syncFromRSU() Start...");
+        submitPull(progressBar, progressLabel, false);
+    }
+
+    private void submitPull(ProgressBar progressBar, Label progressLabel, boolean pushFirst) {
+        logger.debug("RunSignUpDAO: sync from RSU requested (push first: {})", pushFirst);
 
         // Check the config
         if (!isSetup.get()) {
@@ -214,465 +224,486 @@ public class RunSignUpDAO {
             return;
         }
 
-        Task resyncTask = new Task<Void>() {
+        if (!pullActive.compareAndSet(false, true)) {
+            logger.debug("RunSignUpDAO: a sync from RSU is already queued or running, ignoring the request");
+            return;
+        }
+
+        Task<Void> pullTask = createPullTask(progressBar, progressLabel, pushFirst);
+
+        Platform.runLater(() -> {
+            progressBar.progressProperty().bind(pullTask.progressProperty());
+            progressLabel.textProperty().bind(pullTask.messageProperty());
+        });
+
+        try {
+            syncExecutor.execute(pullTask);
+        } catch (RejectedExecutionException ex) {
+            logger.error("RunSignUpDAO: unable to queue the sync from RSU", ex);
+            pullActive.set(false);
+        }
+    }
+
+    private Task<Void> createPullTask(ProgressBar progressBar, Label progressLabel, boolean pushFirst) {
+        return new Task<Void>() {
             @Override
             protected Void call() {
-                logger.debug("SyncFromRSU Thread Started");
-                syncInProgress = true;
-
-                updateProgress(0, 100);
-
-                // if we are useing a username / password, (re)generate the tmp_key and tmp_secret
-                // if we are using OAuth, make sure the access token is still good
-                logger.debug("syncFromRSU: using login type {}", rsuConfig.rsuLoginType);
-                if (RSUConfig.LOGIN_PASSWORD.equals(rsuConfig.rsuLoginType)) {
-                    updateRSUKeys();
-                } else if (RSUConfig.LOGIN_OAUTH.equals(rsuConfig.rsuLoginType)) {
-                    ensureFreshToken(false);
-                }
-                
-                
-                Map<Integer,Participant> regIDtoParticipantMap = new HashMap<>();
-                Map<Integer,Participant> userIDtoParticipantMap = new HashMap<>();
-                
-                partDAO.listParticipants().forEach(p -> {
-                    // locally created participants have no RSU user id, don't map them
-                    if (p.getRegUserID() != null) userIDtoParticipantMap.put(p.getRegUserID(), p);
-                    p.getRegID2RaceIDDMap().keySet().forEach(reg -> {regIDtoParticipantMap.put(reg,p);});
-                
-                });
-                
-                // Quick count for the progress bar
-                Integer eventsToProcess = 0;
-                Integer eventsProcessed = 0;
-                for (Integer a: rsuConfig.eventToRaceMap.keySet())
-                    if (!rsuConfig.eventToRaceMap.get(a).equals(-1)) eventsToProcess+=2;
-                
-                // Timestamp to track when we last synced w/ RSU                
-                Long lastRunTS = Instant.now().getEpochSecond();
-                
-                // default pageSize for RSU Requests
-                Integer pageSize = 1000;
-
-                // The first error RSU returned (if any). If set, we don't
-                // advance the last sync timestamp so the next sync retries.
+                logger.debug("SyncFromRSU started on the RSU sync worker");
                 RSUError syncError = null;
-                
-                // For each Event_ID that is not set to "IGNORE", download the participants
-                for (Integer event: rsuConfig.eventToRaceMap.keySet()) {
-                    if (!rsuConfig.eventToRaceMap.get(event).equals(-1)) { 
-                        Integer regReturned = 0;
-                        Integer page = 1;
-                        logger.info("Getting registrations for Race with event_id {} from RSU", event);
-                        
-                        
-                        Race race = RaceDAO.getInstance().getRaceByID(rsuConfig.eventToRaceMap.get(event));
-                        Boolean multipleWaves = race.getWaves().size() > 1;
-                        
-                        Wave defaultWave = race.getWaves().getLast();
-                        
-                        updateMessage("Syncing " + race.getRaceName() + "...");
-                                         
-                        try {
-                            do {
+                String doneMessage = "Done!";
 
-                                StringBuilder rsuURL = new StringBuilder();
-                                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
-                                rsuURL.append("/participants?format=json&event_id=").append(event);
-                                rsuURL.append("&page=").append(page.toString()).append("&results_per_page=").append(pageSize);
-                                rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
-                                rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
-                                
-                                // log it now before we tack on the key and secret
-                                logger.debug("Participant request for race_id={} and event_id={}: {}", rsuConfig.rsuRaceID, event, rsuURL.toString());
+                try {
+                    updateProgress(0, 100);
 
-                                HttpRequest request = authorizedRequest(rsuURL, currentAuth())
-                                        .build();
-
-                                HttpClient client = HttpClient.newHttpClient();
-
-                                try {
-                                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                                    if (response.statusCode() == 200) {
-
-                                        if (response.body().startsWith("[{")) { // We have a json array....
-                                            try {
-                                                JSONArray rsuResponse = new JSONArray(response.body());
-                                                logger.trace("RSU Raw Response: {} ",rsuResponse.toString(4));
-                                                if (rsuResponse.getJSONObject(0).isNull("participants")) {
-                                                    logger.debug("No participants returned.");
-                                                    break;
-                                                }       
-                                                
-                                                JSONArray results = rsuResponse.getJSONObject(0).getJSONArray("participants");
-                                                logger.trace(results.toString(4));
-
-                                                regReturned = results.length();
-                                                for (int j = 0; j < results.length(); j++) {
-                                                    JSONObject rsuReg = results.getJSONObject(j);
-                                                                                                            
-                                                    Integer rsuRegID = rsuReg.optIntegerObject("registration_id");
-                                                    Integer rsuUserID = rsuReg.getJSONObject("user").optIntegerObject("user_id");
-                                                    Participant p;
-                                                    if (regIDtoParticipantMap.containsKey(rsuRegID)) {
-                                                        p = regIDtoParticipantMap.get(rsuRegID);
-                                                        logger.trace("RSUSync: Found existing RSU RegistrationID {} for {}", rsuRegID, p.fullNameProperty().getValue() );
-                                                    } else if (rsuUserID != null && userIDtoParticipantMap.containsKey(rsuUserID)) {
-                                                        p = userIDtoParticipantMap.get(rsuUserID);
-                                                        logger.trace("RSUSync: Found existing RSU UserID {} for {}", rsuUserID, p.fullNameProperty().getValue() );
-                                                    } else {
-                                                        p = new Participant();
-                                                        logger.trace("RSUSync: unable to find an existing registration or user, creating a new user....");
-                                                        p.setRegSyncNeeded(false);
-                                                    }
-                                                    
-                                                    // If the particiopant is pending a sync to RSU, skip it.
-                                                    // if (p.getRegSyncNeeded()) break;
-                                                    
-                                                    
-                                                    
-                                                    CountDownLatch platformDone = new CountDownLatch(1);
-                                                    Platform.runLater(() -> {    
-
-                                                        // Basic RSU Attributes
-                                                        // ("First_Name", "Middle_Name", "Last_Name"));
-                                                        // ("Gender", "Age", "DOB", "Bib"));
-                                                        // ("City", "State", "Country"));
-                                                        // ("EMail", "Giveaway", "isAnonymous", "Team_Name"));
-                                                        //
-                                                        // Everything else is a question prompt text
-
-                                                        p.setBib(rsuReg.optString("bib_num"));
-
-                                                        JSONObject pJSON = rsuReg.getJSONObject("user");
-
-                                                        // set the RSU UserID
-                                                        p.setRegUserID(pJSON.optIntegerObject("user_id"));
-
-
-                                                        p.setFirstName(pJSON.optString("first_name"));
-                                                        p.setMiddleName(pJSON.optString("middle_name"));
-                                                        p.setLastName(pJSON.optString("last_name"));
-                                                        p.setEmail(pJSON.optString("email"));
-                                                        p.setSex(pJSON.optString("gender"));
-                                                        //if (pJSON.optString("is_anonymous").equalsIgnoreCase("T")) p.setIsAnon(Boolean.TRUE);
-                                                        p.setAge(rsuReg.optIntegerObject("age"));
-                                                        p.setBirthday(pJSON.optString("dob"));
-                                                        
-
-                                                        JSONObject aJSON = pJSON.getJSONObject("address");
-                                                        p.setCity(aJSON.optString("city"));
-                                                        p.setState(aJSON.optString("state"));
-                                                        p.setZip(aJSON.optString("zip"));
-                                                        p.setCountry(aJSON.optString("country_code"));
-                                                        
-                                                        
-                                                        // Cleanup the name / city     
-                                                        
-                                                        // look for inadvertant reduplication
-                                                        // e.g "Colorado SpringsColorado Springs"
-                                                        // Actual reduplicated names will have an odd length (like "Walla Walla")
-                                                        if (p.getCity().length() % 2 == 0) {
-                                                            String c = p.getCity();
-                                                            if (c.toLowerCase().substring(0, (c.length()/2)).equals(c.toLowerCase().substring(c.length()/2, c.length()))) {
-                                                                c = c.substring(0, (c.length()/2));
-                                                                logger.debug("Reduplicated City: {} -> {}",p.getCity(),c);
-                                                                p.setCity(c);
-                                                                p.setRegSyncNeeded(true);
-                                                            }
-                                                        }
-
-                                                                                                           
-                                                        if(rsuConfig.capNormalize != StringCapitalizationNormalizer.NONE){
-                                                            Boolean update = false;
-                                                            String f = rsuConfig.capNormalize.normalize(p.getFirstName());
-                                                            if (!f.equals(p.getFirstName())) {
-                                                                update = true;
-                                                                logger.trace("Normalizing First Name: {} -> {}",p.getFirstName(),f);
-                                                                p.setFirstName(f);
-                                                            }
-
-                                                            String m = rsuConfig.capNormalize.normalize(p.getMiddleName());
-                                                            if (!m.equals(p.getMiddleName())) {
-                                                                update = true;
-                                                                logger.trace("Normalizing Middle Name: {} -> {}",p.getFirstName(),f);
-                                                                p.setMiddleName(m);
-                                                            }
-
-                                                            String l = rsuConfig.capNormalize.normalize(p.getLastName());
-                                                            if (!l.equals(p.getLastName())) {
-                                                                update = true;
-                                                                logger.trace("Normalizing Last Name: {} -> {}",p.getFirstName(),f);
-                                                                p.setLastName(l);
-                                                            }
-
-                                                            String c = rsuConfig.capNormalize.normalize(p.getCity());
-                                                            if (!c.equals(p.getCity())){
-                                                                update = true;
-                                                                logger.trace("Normalizing City: {} -> {}",p.getFirstName(),f);
-                                                                p.setCity(c);
-                                                            }
-
-                                                            if (update) {
-                                                                p.setRegSyncNeeded(update);
-                                                            }                                                            
-                                                        } 
-                                                        
-                                                        // Work on a copy of the wave list. Never hand the participant's
-                                                        // own wave list back to setWaves().
-                                                        List<Wave> newWaves = new ArrayList<>(p.wavesObservableList());
-                                                        boolean wavesChanged = false;
-                                                        if (!newWaves.isEmpty()) logger.trace("syncFromRSU: Participant {} is already in {} wave(s)",p.fullNameProperty().getValue(),newWaves.size());
-
-                                                        // Was this registration previously in a different RSU event? (moved within RSU)
-                                                        Integer oldEvent = p.getRegID2RaceIDDMap().get(rsuRegID);
-                                                        if (oldEvent != null && !oldEvent.equals(event)) {
-                                                            Integer oldRaceID = rsuConfig.eventToRaceMap.get(oldEvent);
-                                                            logger.debug("RSUSync: RegID {} for {} moved from RSU event {} to {}", rsuRegID, p.fullNameProperty().getValueSafe(), oldEvent, event);
-                                                            if (oldRaceID != null && !oldRaceID.equals(-1) && !oldRaceID.equals(race.getID())) {
-                                                                if (otherRegInRace(p, rsuRegID, oldRaceID)) {
-                                                                    logger.debug("RSUSync: keeping the old race waves for {}, another registration still maps to race id {}", p.fullNameProperty().getValueSafe(), oldRaceID);
-                                                                } else {
-                                                                    logger.debug("RSUSync: removing {} from race id {}", p.fullNameProperty().getValueSafe(), oldRaceID);
-                                                                    wavesChanged |= newWaves.removeIf(w -> Objects.equals(w.getRace().getID(), oldRaceID));
-                                                                }
-                                                            }
-                                                        }
-
-                                                        // Make sure they are in the right wave for this race
-                                                        Wave targetWave = waveForRace(race, p.getBib(), defaultWave);
-                                                        Optional<Wave> existingWave = newWaves.stream().filter(w -> Objects.equals(w.getRace().getID(), race.getID())).findFirst();
-                                                        if (existingWave.isEmpty()) {
-                                                            logger.debug("RSUSync: adding {} to {} ({})", p.fullNameProperty().getValueSafe(), race.getRaceName(), targetWave.getWaveName());
-                                                            newWaves.add(targetWave);
-                                                            wavesChanged = true;
-                                                        } else if (multipleWaves && existingWave.get() != targetWave) {
-                                                            logger.debug("RSUSync: moving {} from wave {} to {}", p.fullNameProperty().getValueSafe(), existingWave.get().getWaveName(), targetWave.getWaveName());
-                                                            newWaves.remove(existingWave.get());
-                                                            newWaves.add(targetWave);
-                                                            wavesChanged = true;
-                                                        } else logger.trace("RSUSync: participant was already in this race/wave");
-
-                                                        if (wavesChanged) p.setWaves(newWaves);
-
-                                                        p.getRegID2RaceIDDMap().put(rsuRegID,event);
-                                                           
-                                                        
-                                                        platformDone.countDown();
-                                                    });
-                                                    
-                                                    platformDone.await();
-                                                    // save
-                                                    if (p.getID() > 0) partDAO.updateParticipant(p);
-                                                    else partDAO.addParticipant(p);
-                                                    
-                                                    regIDtoParticipantMap.put(rsuRegID, p);
-                                                    if (p.getRegUserID() != null) userIDtoParticipantMap.put(p.getRegUserID(), p);
-                                                    
-                                                    updateMessage(p.fullNameProperty().getValueSafe());
-                                                    
-                                                }
-                                                logger.debug("Found " + results.length() + " registrations\n\n");
-                                            } catch (org.json.JSONException exj) {
-                                                logger.error("JSON Exception: {}",exj.getMessage(),exj);
-                                                regReturned = 0;
-                                            }
-                                            page++;
-                                        } else {
-                                            RSUError err = RSUError.from(response);
-                                            logger.error("Error in RSU Participant request: {} ", err != null ? err : response.body());
-                                            if (err == null || !err.isCallerError()) handleAuthFailure();
-                                            if (syncError == null && err != null) syncError = err;
-                                        }
-                                    } else {
-                                        RSUError err = RSUError.from(response);
-                                        logger.error("Error in RSU response: {} ", err);
-                                        if (err != null && err.isAuthError()) handleAuthFailure();
-                                        if (syncError == null) syncError = err;
-                                    }
-                                } catch (Exception ex) {
-                                    logger.error("Exception in HttpClient response: ", ex);
-                                }
-                            } while (regReturned >= 1000);
-                        } catch (Exception ex) {
-                            logger.debug("RSU sync Exception: " + ex.getMessage());
+                    // Push our pending changes first. Only a systemic failure
+                    // (bad credentials, RSU down, ...) stops the pull, one bad
+                    // record does not.
+                    if (pushFirst) {
+                        updateMessage("Sending changes to RunSignUp...");
+                        PushOutcome push = doSyncToRSU();
+                        if (push.systemicError() != null) {
+                            syncError = push.systemicError();
+                            throw new SyncStopped();
                         }
-
-                        updateProgress(++eventsProcessed, eventsToProcess);
+                        if (!push.failed().isEmpty()) {
+                            doneMessage = "Done. " + push.failed().size() + " participant(s) could not be sent to RunSignUp, see the log.";
+                        }
                     }
-                }
 
-//              // Removed Registrations
-                // For each Event_ID that is not set to "IGNORE", download the participants
-                for (Integer event: rsuConfig.eventToRaceMap.keySet()) {
-                    if (!rsuConfig.eventToRaceMap.get(event).equals(-1)) { 
-                        Integer regReturned = 0;
-                        Integer page = 1;
-                        
-                        Race race = RaceDAO.getInstance().getRaceByID(rsuConfig.eventToRaceMap.get(event));
-                        
+                    // if we are useing a username / password, (re)generate the tmp_key and tmp_secret
+                    // if we are using OAuth, make sure the access token is still good
+                    logger.debug("syncFromRSU: using login type {}", rsuConfig.rsuLoginType);
+                    if (RSUConfig.LOGIN_PASSWORD.equals(rsuConfig.rsuLoginType)) {
+                        updateRSUKeys();
+                    } else if (RSUConfig.LOGIN_OAUTH.equals(rsuConfig.rsuLoginType)) {
+                        ensureFreshToken(false);
+                    }
+
+                    Map<Integer,Participant> regIDtoParticipantMap = new HashMap<>();
+                    Map<Integer,Participant> userIDtoParticipantMap = new HashMap<>();
+
+                    partDAO.listParticipants().forEach(p -> {
+                        // locally created participants have no RSU user id, don't map them
+                        if (p.getRegUserID() != null) userIDtoParticipantMap.put(p.getRegUserID(), p);
+                        p.getRegID2RaceIDDMap().keySet().forEach(reg -> {regIDtoParticipantMap.put(reg,p);});
+                    });
+
+                    // Quick count for the progress bar
+                    int eventsToProcess = 0;
+                    int eventsProcessed = 0;
+                    for (Integer a: rsuConfig.eventToRaceMap.keySet())
+                        if (!rsuConfig.eventToRaceMap.get(a).equals(-1)) eventsToProcess+=2;
+
+                    // Timestamp to track when we last synced w/ RSU
+                    Long lastRunTS = Instant.now().getEpochSecond();
+
+                    // Registrations that we could not import (bad data from RSU)
+                    AtomicInteger skipped = new AtomicInteger(0);
+
+                    // For each Event_ID that is not set to "IGNORE", download the participants
+                    for (Integer event: rsuConfig.eventToRaceMap.keySet()) {
+                        Race race = mappedRace(event);
+                        if (race == null) continue;
+
+                        boolean multipleWaves = race.getWaves().size() > 1;
+                        Wave defaultWave = race.getWaves().getLast();
+
+                        logger.info("Getting registrations for Race with event_id {} from RSU", event);
+                        updateMessage("Syncing " + race.getRaceName() + "...");
+
+                        StringBuilder rsuURL = new StringBuilder();
+                        rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
+                        rsuURL.append("/participants?format=json&event_id=").append(event);
+                        rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
+                        rsuURL.append("&include_user_anonymous_flag=T&include_questions=T&include_registration_addons=T&supports_nb=T");
+
+                        syncError = fetchPages(rsuURL.toString(), page -> {
+                            if (page.isEmpty() || page.getJSONObject(0).isNull("participants")) {
+                                logger.debug("No participants returned.");
+                                return 0;
+                            }
+                            JSONArray results = page.getJSONObject(0).getJSONArray("participants");
+                            logger.trace(results.toString(4));
+                            for (int j = 0; j < results.length(); j++) {
+                                JSONObject rsuReg = results.optJSONObject(j);
+                                try {
+                                    Participant p = importRegistration(rsuReg, event, race, defaultWave, multipleWaves, regIDtoParticipantMap, userIDtoParticipantMap);
+                                    updateMessage(p.fullNameProperty().getValueSafe());
+                                } catch (Exception ex) {
+                                    skipped.incrementAndGet();
+                                    logger.error("syncFromRSU: unable to import RSU registration {}: {}",
+                                            rsuReg == null ? "?" : rsuReg.opt("registration_id"), ex.getMessage(), ex);
+                                }
+                            }
+                            logger.debug("Found {} registrations", results.length());
+                            return results.length();
+                        });
+                        updateProgress(++eventsProcessed, eventsToProcess);
+                        if (syncError != null) throw new SyncStopped();
+                    }
+
+                    // Removed Registrations
+                    for (Integer event: rsuConfig.eventToRaceMap.keySet()) {
+                        Race race = mappedRace(event);
+                        if (race == null) continue;
+
                         logger.info("Getting removed registrations for {} with RSU EventID {}",race.getRaceName(), event);
 
-                        try {
-                            do {
+                        StringBuilder rsuURL = new StringBuilder();
+                        rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
+                        rsuURL.append("/removed-participants?format=json&event_id=").append(event);
+                        rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
+                        rsuURL.append("&condensed_format=F");
 
-                                StringBuilder rsuURL = new StringBuilder();
-                                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
-                                rsuURL.append("/removed-participants?format=json&event_id=").append(event);
-                                rsuURL.append("&page=").append(page.toString()).append("&results_per_page=").append(pageSize);
-                                rsuURL.append("&modified_after_timestamp=").append(rsuConfig.rsuLastSync);
-                                rsuURL.append("&condensed_format=F");
-
-                                // log it now before we tack on the key and secret
-                                logger.debug("Participant request for race_id={} and event_id={}: {}", rsuConfig.rsuRaceID, event, rsuURL.toString());
-
-                                HttpRequest request = authorizedRequest(rsuURL, currentAuth())
-                                        .build();
-
-                                HttpClient client = HttpClient.newHttpClient();
-
+                        syncError = fetchPages(rsuURL.toString(), page -> {
+                            JSONObject first = page.isEmpty() ? null : page.optJSONObject(0);
+                            JSONObject eventJSON = first == null ? null : first.optJSONObject("event");
+                            JSONArray results = eventJSON == null ? null : eventJSON.optJSONArray("participants");
+                            if (results == null) return 0;
+                            logger.trace(results.toString(4));
+                            for (int j = 0; j < results.length(); j++) {
+                                JSONObject removedReg = results.optJSONObject(j);
+                                Integer regID = removedReg == null ? null : removedReg.optIntegerObject("registration_id");
+                                if (regID == null) continue;
                                 try {
-                                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                                    if (response.statusCode() == 200) {
-                                        if (response.body().startsWith("[{")) { // We have a json array....
-                                            try {
-                                                JSONArray results = new JSONArray(response.body()).getJSONObject(0).getJSONObject("event").getJSONArray("participants");
-                                                logger.trace(results.toString(4));
-
-                                                regReturned = results.length();
-                                                for (int j = 0; j < results.length(); j++) {
-                                                    JSONObject removedReg = results.getJSONObject(j);
-                                                    Integer regID = removedReg.optIntegerObject("registration_id");
-                                                    
-                                                    logger.debug("Removed Registration for {}: RegID: {}", race,regID);
-
-
-                                                    // Lookup existing registration
-                                                    if (regIDtoParticipantMap.containsKey(regID)) {
-                                                        Participant p = regIDtoParticipantMap.get(regID);
-                                                        logger.trace("RSUSync: Found existing RSU RegistrationID {} for {}", regID, p.fullNameProperty().toString() );
-
-                                                        // If this registration now maps to a different event (it was moved),
-                                                        // it is still active. Leave it alone.
-                                                        Integer mappedEvent = p.getRegID2RaceIDDMap().get(regID);
-                                                        if (mappedEvent != null && !mappedEvent.equals(event)) {
-                                                            logger.debug("RSUSync: Removed RegID {} for {} is now mapped to RSU event {}, not {}. Skipping.", regID, p.fullNameProperty().getValueSafe(), mappedEvent, event);
-                                                            continue;
-                                                        }
-
-                                                        // Cleanup the regid -> wave map
-                                                        p.getRegID2RaceIDDMap().remove(regID);
-
-                                                        // Remove the participant from the race/wave unless another
-                                                        // registration still puts them in this race
-                                                        if (otherRegInRace(p, regID, race.getID())) {
-                                                            logger.debug("RSUSync: {} has another registration for {}, keeping them in the race", p.fullNameProperty().getValueSafe(), race.getRaceName());
-                                                        } else {
-                                                            Set<Wave> waves = new HashSet();
-                                                            p.wavesObservableList().forEach(w -> {
-                                                                if (!Objects.equals(w.getRace().getID(), race.getID())) waves.add(w);
-                                                            });
-                                                            logger.debug("RSUSync: removing {} from {}", p.fullNameProperty().getValueSafe(), race.getRaceName());
-                                                            p.setWaves(waves);
-                                                        }
-
-                                                        // if they are no longer registered for anything, delete them
-                                                        if (p.getWaveIDs().isEmpty()) {
-                                                            partDAO.removeParticipant(p);
-                                                        } else {
-                                                            partDAO.updateParticipant(p);
-                                                        }
-                                                    } else logger.trace("RSUSync: Unable to find existing registration with id {}",removedReg.optIntegerObject("registration_id"));
-
-                                                    
-
-                                                }
-                                                logger.debug("Processed " + results.length() + " removed registrations");
-                                            } catch (org.json.JSONException exJ) {
-                                                regReturned = 0;
-                                                logger.debug("JSON Exception in get removed-participants: " + exJ.getMessage());
-
-                                            }//.getJSONObject(0);
-
-                                            page++;
-                                        } else {
-                                            RSUError err = RSUError.from(response);
-                                            logger.error("Error in RSU Participant request: {} ", err != null ? err : response.body());
-                                            if (err == null || !err.isCallerError()) handleAuthFailure();
-                                            if (syncError == null && err != null) syncError = err;
-                                        }
-                                    } else {
-                                        RSUError err = RSUError.from(response);
-                                        logger.error("Error in RSU response: {} ", err);
-                                        if (err != null && err.isAuthError()) handleAuthFailure();
-                                        if (syncError == null) syncError = err;
-                                    }
+                                    removeRegistration(regID, event, race, regIDtoParticipantMap);
                                 } catch (Exception ex) {
-                                    logger.error("Exception in HttpClient response: ", ex);
+                                    skipped.incrementAndGet();
+                                    logger.error("syncFromRSU: unable to process removed RSU registration {}: {}", regID, ex.getMessage(), ex);
                                 }
-                            } while (regReturned >= 1000);
-                        } catch (Exception ex) {
-                            logger.debug("RSU sync Exception: " + ex.getMessage());
-                        }
-
-                    updateProgress(++eventsProcessed, eventsToProcess);
+                            }
+                            logger.debug("Processed {} removed registrations", results.length());
+                            return results.length();
+                        });
+                        updateProgress(++eventsProcessed, eventsToProcess);
+                        if (syncError != null) throw new SyncStopped();
                     }
-                }
-
-
-                if (syncError == null) {
-                    updateMessage("Done!");
-                    updateProgress(1,1);
 
                     // save lastRunTS
                     rsuConfig.setRSULastSync(lastRunTS);
-                    // Save config to DB
-                    Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-                    s.beginTransaction();
-                    s.saveOrUpdate(rsuConfig);
-                    s.getTransaction().commit();
-                } else {
+                    saveRSUConfig();
+
+                    if (skipped.get() > 0) doneMessage = "Done. " + skipped.get() + " registration(s) could not be imported, see the log.";
+                    updateMessage(doneMessage);
+                    updateProgress(1,1);
+                } catch (SyncStopped stop) {
                     // Leave the last sync timestamp alone so that the next
                     // sync picks up anything we missed
-                    logger.error("syncFromRSU: RunSignUp returned an error, not updating the last sync timestamp: {}", syncError);
-                    updateMessage("RunSignUp: " + syncError.userMessage());
+                    logger.error("syncFromRSU: stopped, not updating the last sync timestamp: {}", syncError);
+                    updateMessage("RunSignUp: " + (syncError == null ? "sync stopped" : syncError.userMessage()));
                     updateProgress(0,1);
+                } catch (Exception ex) {
+                    logger.error("syncFromRSU: unexpected error, not updating the last sync timestamp", ex);
+                    syncError = RSUError.unexpected(0, ex.getMessage());
+                    updateMessage("RunSignUp sync failed: " + ex.getMessage());
+                    updateProgress(0,1);
+                } finally {
+                    pullActive.set(false);
+                    boolean clearLater = syncError == null;
+                    Platform.runLater(() -> {
+                        progressBar.progressProperty().unbind();
+                        progressLabel.textProperty().unbind();
+                        if (clearLater) {
+                            // Clear the "Done!" message after a bit, unless another sync has started
+                            PauseTransition pause = new PauseTransition(javafx.util.Duration.seconds(10));
+                            pause.setOnFinished(e -> {
+                                if (!progressLabel.textProperty().isBound()) progressLabel.setText("");
+                                if (!progressBar.progressProperty().isBound()) progressBar.setProgress(0);
+                            });
+                            pause.play();
+                        }
+                    });
                 }
-                
-                syncInProgress = false;
-                
-                if (syncError == null) {
-                    try {
-                        Thread.sleep(10000);
-                    } catch (InterruptedException ex) {
-                        // We don't really care....
-                    } finally {
-                        updateMessage("");
-                        updateProgress(0,1);
-                    }
-                }
-                
-                Platform.runLater(() -> {
-                    progressBar.progressProperty().unbind();
-                    progressLabel.textProperty().unbind();
-                });
-
                 return null;
             }
         };
+    }
 
+    // Thrown to stop a pull after an RSU error
+    private static class SyncStopped extends Exception {
+        SyncStopped() { super(null, null, false, false); }
+    }
+
+    /**
+     * The Pika race for the RSU event, or null if the event is ignored or
+     * maps to a race that no longer exists.
+     */
+    private Race mappedRace(Integer event) {
+        Integer raceID = rsuConfig.eventToRaceMap.get(event);
+        if (raceID == null || raceID.equals(-1)) return null;
+        Race race = RaceDAO.getInstance().getRaceByID(raceID);
+        if (race == null || race.getWaves().isEmpty()) {
+            logger.error("syncFromRSU: RSU event {} is mapped to race id {} which no longer exists or has no waves. Skipping it. Re-run the RSU setup to fix the mapping.", event, raceID);
+            return null;
+        }
+        return race;
+    }
+
+    private static final int PAGE_SIZE = 1000;
+    // Safety net: 100 pages of 1000 = 100k registrations per event
+    private static final int MAX_PAGES = 100;
+
+    @FunctionalInterface
+    private interface PageHandler {
+        /** Process one page and return the number of records on it */
+        int handle(JSONArray page) throws Exception;
+    }
+
+    /**
+     * Request each page of results until a short page comes back.
+     * Returns null when every page was processed, otherwise the error that
+     * stopped the paging. A failed page is never requested again here:
+     * RSUHttp has already retried it if that was worthwhile.
+     */
+    private RSUError fetchPages(String baseURL, PageHandler handler) {
+        for (int page = 1; page <= MAX_PAGES; page++) {
+            StringBuilder url = new StringBuilder(baseURL);
+            url.append("&page=").append(page).append("&results_per_page=").append(PAGE_SIZE);
+
+            // log it now before we tack on the key and secret
+            logger.debug("RSU page request: {}", url);
+
+            RSUHttp.Result result = RSUHttp.send(authorizedRequest(url, currentAuth()).build());
+            if (!result.ok()) {
+                logger.error("RSU request for page {} failed: {}", page, result.error());
+                if (result.error().isAuthError()) handleAuthFailure();
+                return result.error();
+            }
+
+            String body = result.body().strip();
+            if (!body.startsWith("[")) {
+                RSUError err = RSUError.unexpected(result.status(), body);
+                logger.error("RSU request for page {} returned {}", page, err);
+                return err;
+            }
+
+            int count;
+            try {
+                count = handler.handle(new JSONArray(body));
+            } catch (Exception ex) {
+                logger.error("Unable to process page {} from RSU: {}", page, ex.getMessage(), ex);
+                return RSUError.unexpected(result.status(), ex.getMessage());
+            }
+            if (count < PAGE_SIZE) return null;
+        }
+        logger.error("RSU paging stopped after {} pages for {}", MAX_PAGES, baseURL);
+        return RSUError.unexpected(200, "More than " + MAX_PAGES + " pages of results");
+    }
+
+    /**
+     * Create or update the participant for an RSU registration. The
+     * participant is updated on the FX thread and then saved.
+     */
+    private Participant importRegistration(JSONObject rsuReg, Integer event, Race race, Wave defaultWave, boolean multipleWaves,
+            Map<Integer,Participant> regIDtoParticipantMap, Map<Integer,Participant> userIDtoParticipantMap) throws Exception {
+
+        Integer rsuRegID = rsuReg.optIntegerObject("registration_id");
+        if (rsuRegID == null) throw new IllegalArgumentException("registration has no registration_id");
+        JSONObject userJSON = rsuReg.optJSONObject("user");
+        if (userJSON == null) throw new IllegalArgumentException("registration has no user");
+        Integer rsuUserID = userJSON.optIntegerObject("user_id");
+
+        Participant p;
+        if (regIDtoParticipantMap.containsKey(rsuRegID)) {
+            p = regIDtoParticipantMap.get(rsuRegID);
+            logger.trace("RSUSync: Found existing RSU RegistrationID {} for {}", rsuRegID, p.fullNameProperty().getValue() );
+        } else if (rsuUserID != null && userIDtoParticipantMap.containsKey(rsuUserID)) {
+            p = userIDtoParticipantMap.get(rsuUserID);
+            logger.trace("RSUSync: Found existing RSU UserID {} for {}", rsuUserID, p.fullNameProperty().getValue() );
+        } else {
+            p = new Participant();
+            logger.trace("RSUSync: unable to find an existing registration or user, creating a new user....");
+            p.setRegSyncNeeded(false);
+        }
+
+        // Update the participant on the FX thread. Always release the latch,
+        // even if the update throws, so the sync can never hang here.
+        CountDownLatch platformDone = new CountDownLatch(1);
+        AtomicReference<Exception> fxError = new AtomicReference<>();
         Platform.runLater(() -> {
-            progressBar.progressProperty().bind(resyncTask.progressProperty());
-            progressLabel.textProperty().bind(resyncTask.messageProperty());
-        });
-        
+            try {
 
-        Thread resync = new Thread(resyncTask);
-        
-        resync.setDaemon(true);
-        resync.start();
+                // Basic RSU Attributes
+                // ("First_Name", "Middle_Name", "Last_Name"));
+                // ("Gender", "Age", "DOB", "Bib"));
+                // ("City", "State", "Country"));
+                // ("EMail", "Giveaway", "isAnonymous", "Team_Name"));
+                //
+                // Everything else is a question prompt text
+
+                p.setBib(rsuReg.optString("bib_num"));
+
+                JSONObject pJSON = rsuReg.getJSONObject("user");
+
+                // set the RSU UserID
+                p.setRegUserID(pJSON.optIntegerObject("user_id"));
+
+
+                p.setFirstName(pJSON.optString("first_name"));
+                p.setMiddleName(pJSON.optString("middle_name"));
+                p.setLastName(pJSON.optString("last_name"));
+                p.setEmail(pJSON.optString("email"));
+                p.setSex(pJSON.optString("gender"));
+                //if (pJSON.optString("is_anonymous").equalsIgnoreCase("T")) p.setIsAnon(Boolean.TRUE);
+                p.setAge(rsuReg.optIntegerObject("age"));
+                p.setBirthday(pJSON.optString("dob"));
+
+
+                JSONObject aJSON = pJSON.getJSONObject("address");
+                p.setCity(aJSON.optString("city"));
+                p.setState(aJSON.optString("state"));
+                p.setZip(aJSON.optString("zip"));
+                p.setCountry(aJSON.optString("country_code"));
+
+
+                // Cleanup the name / city     
+
+                // look for inadvertant reduplication
+                // e.g "Colorado SpringsColorado Springs"
+                // Actual reduplicated names will have an odd length (like "Walla Walla")
+                if (p.getCity().length() % 2 == 0) {
+                    String c = p.getCity();
+                    if (c.toLowerCase().substring(0, (c.length()/2)).equals(c.toLowerCase().substring(c.length()/2, c.length()))) {
+                        c = c.substring(0, (c.length()/2));
+                        logger.debug("Reduplicated City: {} -> {}",p.getCity(),c);
+                        p.setCity(c);
+                        p.setRegSyncNeeded(true);
+                    }
+                }
+
+
+                if(rsuConfig.capNormalize != StringCapitalizationNormalizer.NONE){
+                    Boolean update = false;
+                    String f = rsuConfig.capNormalize.normalize(p.getFirstName());
+                    if (!f.equals(p.getFirstName())) {
+                        update = true;
+                        logger.trace("Normalizing First Name: {} -> {}",p.getFirstName(),f);
+                        p.setFirstName(f);
+                    }
+
+                    String m = rsuConfig.capNormalize.normalize(p.getMiddleName());
+                    if (!m.equals(p.getMiddleName())) {
+                        update = true;
+                        logger.trace("Normalizing Middle Name: {} -> {}",p.getFirstName(),f);
+                        p.setMiddleName(m);
+                    }
+
+                    String l = rsuConfig.capNormalize.normalize(p.getLastName());
+                    if (!l.equals(p.getLastName())) {
+                        update = true;
+                        logger.trace("Normalizing Last Name: {} -> {}",p.getFirstName(),f);
+                        p.setLastName(l);
+                    }
+
+                    String c = rsuConfig.capNormalize.normalize(p.getCity());
+                    if (!c.equals(p.getCity())){
+                        update = true;
+                        logger.trace("Normalizing City: {} -> {}",p.getFirstName(),f);
+                        p.setCity(c);
+                    }
+
+                    if (update) {
+                        p.setRegSyncNeeded(update);
+                    }                                                            
+                } 
+
+                // Work on a copy of the wave list. Never hand the participant's
+                // own wave list back to setWaves().
+                List<Wave> newWaves = new ArrayList<>(p.wavesObservableList());
+                boolean wavesChanged = false;
+                if (!newWaves.isEmpty()) logger.trace("syncFromRSU: Participant {} is already in {} wave(s)",p.fullNameProperty().getValue(),newWaves.size());
+
+                // Was this registration previously in a different RSU event? (moved within RSU)
+                Integer oldEvent = p.getRegID2RaceIDDMap().get(rsuRegID);
+                if (oldEvent != null && !oldEvent.equals(event)) {
+                    Integer oldRaceID = rsuConfig.eventToRaceMap.get(oldEvent);
+                    logger.debug("RSUSync: RegID {} for {} moved from RSU event {} to {}", rsuRegID, p.fullNameProperty().getValueSafe(), oldEvent, event);
+                    if (oldRaceID != null && !oldRaceID.equals(-1) && !oldRaceID.equals(race.getID())) {
+                        if (otherRegInRace(p, rsuRegID, oldRaceID)) {
+                            logger.debug("RSUSync: keeping the old race waves for {}, another registration still maps to race id {}", p.fullNameProperty().getValueSafe(), oldRaceID);
+                        } else {
+                            logger.debug("RSUSync: removing {} from race id {}", p.fullNameProperty().getValueSafe(), oldRaceID);
+                            wavesChanged |= newWaves.removeIf(w -> Objects.equals(w.getRace().getID(), oldRaceID));
+                        }
+                    }
+                }
+
+                // Make sure they are in the right wave for this race
+                Wave targetWave = waveForRace(race, p.getBib(), defaultWave);
+                Optional<Wave> existingWave = newWaves.stream().filter(w -> Objects.equals(w.getRace().getID(), race.getID())).findFirst();
+                if (existingWave.isEmpty()) {
+                    logger.debug("RSUSync: adding {} to {} ({})", p.fullNameProperty().getValueSafe(), race.getRaceName(), targetWave.getWaveName());
+                    newWaves.add(targetWave);
+                    wavesChanged = true;
+                } else if (multipleWaves && existingWave.get() != targetWave) {
+                    logger.debug("RSUSync: moving {} from wave {} to {}", p.fullNameProperty().getValueSafe(), existingWave.get().getWaveName(), targetWave.getWaveName());
+                    newWaves.remove(existingWave.get());
+                    newWaves.add(targetWave);
+                    wavesChanged = true;
+                } else logger.trace("RSUSync: participant was already in this race/wave");
+
+                if (wavesChanged) p.setWaves(newWaves);
+
+                p.getRegID2RaceIDDMap().put(rsuRegID,event);
+            } catch (Exception ex) {
+                fxError.set(ex);
+            } finally {
+                platformDone.countDown();
+            }
+        });
+
+        if (!platformDone.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("timed out waiting for the FX thread");
+        if (fxError.get() != null) throw fxError.get();
+
+        // save
+        if (p.getID() > 0) partDAO.updateParticipant(p);
+        else partDAO.addParticipant(p);
+
+        regIDtoParticipantMap.put(rsuRegID, p);
+        if (p.getRegUserID() != null) userIDtoParticipantMap.put(p.getRegUserID(), p);
+        return p;
+    }
+
+    /**
+     * Process a registration that was removed in RSU
+     */
+    private void removeRegistration(Integer regID, Integer event, Race race, Map<Integer,Participant> regIDtoParticipantMap) {
+        // Lookup existing registration
+        if (regIDtoParticipantMap.containsKey(regID)) {
+            Participant p = regIDtoParticipantMap.get(regID);
+            logger.trace("RSUSync: Found existing RSU RegistrationID {} for {}", regID, p.fullNameProperty().toString() );
+
+            // If this registration now maps to a different event (it was moved),
+            // it is still active. Leave it alone.
+            Integer mappedEvent = p.getRegID2RaceIDDMap().get(regID);
+            if (mappedEvent != null && !mappedEvent.equals(event)) {
+                logger.debug("RSUSync: Removed RegID {} for {} is now mapped to RSU event {}, not {}. Skipping.", regID, p.fullNameProperty().getValueSafe(), mappedEvent, event);
+                return;
+            }
+
+            // Cleanup the regid -> wave map
+            p.getRegID2RaceIDDMap().remove(regID);
+
+            // Remove the participant from the race/wave unless another
+            // registration still puts them in this race
+            if (otherRegInRace(p, regID, race.getID())) {
+                logger.debug("RSUSync: {} has another registration for {}, keeping them in the race", p.fullNameProperty().getValueSafe(), race.getRaceName());
+            } else {
+                Set<Wave> waves = new HashSet();
+                p.wavesObservableList().forEach(w -> {
+                    if (!Objects.equals(w.getRace().getID(), race.getID())) waves.add(w);
+                });
+                logger.debug("RSUSync: removing {} from {}", p.fullNameProperty().getValueSafe(), race.getRaceName());
+                p.setWaves(waves);
+            }
+
+            // if they are no longer registered for anything, delete them
+            if (p.getWaveIDs().isEmpty()) {
+                partDAO.removeParticipant(p);
+            } else {
+                partDAO.updateParticipant(p);
+            }
+        } else logger.trace("RSUSync: Unable to find existing registration with id {}", regID);
     }
 
     public void syncFromRSU() {
@@ -709,400 +740,529 @@ public class RunSignUpDAO {
 
     }
 
-    // Only one push to RSU at a time. Overlapping runs would submit the same
-    // adds / transfers more than once.
-    private final ReentrantLock syncToRSULock = new ReentrantLock();
-
-    public Boolean syncToRSU() {
-        logger.debug("Init: syncToRSU()");
-
-        if (!syncToRSULock.tryLock()) {
-            // Someone else is already pushing. Wait for them to finish and then
-            // run again so that anything flagged after they started is picked up.
-            logger.debug("syncToRSU(): another sync to RSU is in progress, waiting for it to finish");
-            syncToRSULock.lock();
+    /**
+     * Queue a push of the pending local changes to RSU on the RSU sync
+     * worker. Requests made while a push is already queued are merged into
+     * that push, so a burst of edits results in one or two pushes, not one
+     * push per edit.
+     */
+    public void requestPush() {
+        if (!isSetup().get()) return;
+        if (!pushQueued.compareAndSet(false, true)) {
+            logger.debug("requestPush(): a push to RSU is already queued");
+            return;
         }
         try {
-            return doSyncToRSU();
-        } finally {
-            syncToRSULock.unlock();
+            syncExecutor.execute(() -> {
+                // Clear the flag first so that edits made during this push queue another one
+                pushQueued.set(false);
+                try {
+                    doSyncToRSU();
+                } catch (Exception ex) {
+                    logger.error("syncToRSU(): unexpected error", ex);
+                }
+            });
+        } catch (RejectedExecutionException ex) {
+            logger.error("requestPush(): unable to queue the push to RSU", ex);
+            pushQueued.set(false);
         }
     }
 
-    private Boolean doSyncToRSU() {
-
-        Boolean noErrors = true;
-
-        if (rsuConfig.getBiDiSync()) {
-        
-            // Look for new participants and create them
-            //if (noErrors) noErrors = pushNewParticipants();
-
-            // Update general attributes   
-            noErrors = updateParticipants();
-            logger.debug("RunSignUpDAO::syncToRSU() updateParticipants() returned {}",noErrors);
-
-            // look for event adds/transfers/deletes and then handle them. 
-            if (noErrors) noErrors =  swapRSUEvents();
-            logger.debug("RunSignUpDAO::syncToRSU() swapRSUEvents() returned {}",noErrors);
-
-            // Look for deleted participants and delete them
-            // Only do this if everything above succeeded so we don't drop a local
-            // participant whose RSU changes are still pending.
-            if (noErrors) {
-                List<Participant> toBeDeleted = new ArrayList();
-                partDAO.listParticipants().forEach(p -> {
-
-                    if (p.getWaveIDs().isEmpty()) {
-                        toBeDeleted.add(p);
-                        logger.debug("Participant {} is in no races. Marking for deletion.",p.fullNameProperty().getValue());
-                    }
-                });
-                if (! toBeDeleted.isEmpty()) partDAO.blockingRemoveParticipants(toBeDeleted);
-            } else {
-                logger.debug("syncToRSU(): errors pushing to RSU, skipping the removal of participants with no races");
-            }
-
-            // if no issues, clear the rsuSyncNeeded flag
-            if (noErrors){
-                partDAO.listParticipants().forEach(p -> {
-                    if (p.getRegSyncNeeded()){
-                        p.setRegSyncNeeded(false);
-                        partDAO.updateParticipant(p);
-                    }
-                });
-            } else {
-                logger.warn("Error in pushing data to RSU!. Not clearing rsuSyncNeeded flag!");
-            }
+    /**
+     * The result of a push. systemicError is set if the push was stopped
+     * (bad credentials, RSU unavailable, ...). failed holds the participants
+     * that RSU rejected; their changes stay pending.
+     */
+    record PushOutcome(RSUError systemicError, Set<Participant> failed) {
+        boolean ok() {
+            return systemicError == null && failed.isEmpty();
         }
-        
-        return noErrors;
     }
-    
-    public Boolean swapRSUEvents(){
-        
-           
-        List<Registration> transfers = new ArrayList();
-        Map<Integer,List<Registration>> adds = new ConcurrentHashMap();
-        
-        Boolean isOK = true; 
-        
-        logger.trace("Starting swapRSUEvents()...");
-        // Look for folks whos registrations don't match their races
-        // partDAO.listParticipants().parallelStream().forEach(p -> {
+
+    // Number of participants sent to RSU per request
+    private static final int UPDATE_BATCH_SIZE = 100;
+    private static final int TRANSFER_BATCH_SIZE = 100;
+    // Set to 1 to send each add on its own
+    private static final int ADD_BATCH_SIZE = 100;
+
+    // Only call this on the RSU sync worker
+    private PushOutcome doSyncToRSU() {
+
+        Set<Participant> failed = new HashSet<>();
+
+        if (!rsuConfig.getBiDiSync()) return new PushOutcome(null, failed);
+
+        // Only these participants have their sync flag cleared below. Anything
+        // flagged after this point is picked up by the next push.
+        List<Participant> pending = new ArrayList<>();
         partDAO.listParticipants().forEach(p -> {
-            if (p.getRegSyncNeeded()){
-                logger.debug("swapRSUEvents(): checking {}",p.fullNameProperty().getValueSafe());
-                
-                List<Integer> regIDsToRemove = new ArrayList();
-                List<Integer> rsuEventsToAdd = new ArrayList();
+            if (Boolean.TRUE.equals(p.getRegSyncNeeded())) pending.add(p);
+        });
+        if (pending.isEmpty()) {
+            logger.debug("syncToRSU(): nothing to send to RSU");
+            return new PushOutcome(null, failed);
+        }
+        logger.debug("syncToRSU(): sending {} participant(s) to RSU", pending.size());
 
-                        
-                
-                // used to hold what races RSU thinks that we are in
-                Set<Race> races = new HashSet();
-                                
-                // Look for events to remove
-                for (Integer reg: p.getRegID2RaceIDDMap().keySet()){
-                    logger.trace("Checking rsuRegID {} -> {}",reg,p.getRegID2RaceIDDMap().get(reg));
-                    Integer rsuEventID = p.getRegID2RaceIDDMap().get(reg);
-                    Integer pikaRaceID = rsuConfig.getRSUEventMap().get(rsuEventID);
-                    Race race = (pikaRaceID == null || pikaRaceID.equals(-1)) ? null : raceDAO.getRaceByID(pikaRaceID);
-                    if (race == null) {
-                        logger.warn("swapRSUEvents(): RSU RegID {} for {} is in RSU event {} which is not mapped to a Pika race. Skipping.",
-                                reg, p.fullNameProperty().getValueSafe(), rsuEventID);
-                        continue;
-                    }
-                    races.add(race); // we use this in the "events to add" below
-                    logger.debug("Checking if we are still in {}...", race.getRaceName());
-                    Boolean isValid = false;
-                    for(Integer w:p.getWaveIDs()) {
-                        logger.trace("Checking waveID {}",w);
-                        if(Objects.equals(race.getID(), raceDAO.getWaveByID(w).getRace().getID())) isValid=true;
-                        logger.trace("isValid = {}", isValid);
-                    }
-                    if (!isValid) {
-                        regIDsToRemove.add(reg);
-                    }
+        // Update general attributes
+        RSUError error = updateParticipants(pending, failed);
+
+        // look for event adds/transfers and then handle them. One rejected
+        // update does not hold up everyone else's adds and transfers.
+        if (error == null) error = swapRSUEvents(pending, failed);
+
+        if (error != null) {
+            logger.warn("syncToRSU(): stopped, RunSignUp returned {}. The pending changes will be sent on the next sync.", error);
+            return new PushOutcome(error, failed);
+        }
+
+        // Look for deleted participants and delete them
+        // Only do this if everything above succeeded so we don't drop a local
+        // participant whose RSU changes are still pending.
+        if (failed.isEmpty()) {
+            List<Participant> toBeDeleted = new ArrayList();
+            partDAO.listParticipants().forEach(p -> {
+                if (p.getWaveIDs().isEmpty()) {
+                    toBeDeleted.add(p);
+                    logger.debug("Participant {} is in no races. Marking for deletion.",p.fullNameProperty().getValue());
                 }
-                
-                // Look for events to add
-                for(Integer i:p.getWaveIDs()){
-                    Race race = raceDAO.getWaveByID(i).getRace();
-                    logger.trace("Checking to see if we are registered for {} in RSU...",race.getRaceName());
-                    if(! races.contains(race) ) {
-                        if (rsuConfig.getRSUEvent(race) == null ) logger.debug("We are registered for race {} but that is not mapped to any RSU Event!",race.getRaceName());
-                        else {
-                                rsuEventsToAdd.add(rsuConfig.getRSUEvent(race));
-                                logger.debug("We are NOT registered for {}, adding RSU event ID {} to the add list",race.getRaceName(), rsuConfig.getRSUEvent(race));
-                        }
-                    } else logger.trace("We are alread registered for {}",race.getRaceName());
-                }
-                
-                
-                // Registration(Integer rsuRegID, Integer newRSUEventID, Integer newPikaRaceID, Participant participant) 
-                if (!regIDsToRemove.isEmpty() || !rsuEventsToAdd.isEmpty()) {
-                    
-                    while(!regIDsToRemove.isEmpty() && !rsuEventsToAdd.isEmpty()) {
-                        Registration r = new Registration(regIDsToRemove.removeFirst(), rsuEventsToAdd.removeFirst(),null,p);
-                        transfers.add(r);
-                    }
-                    // RSU does not permit deleting registrations via the API.
-                    // Leave any unpaired registrations in place.
-                    for(Integer a: regIDsToRemove) {
-                        logger.warn("swapRSUEvents(): {} is no longer in the race for RSU RegID {} (event {}), but RSU registrations cannot be removed via the API. Leaving it in place.",
-                                p.fullNameProperty().getValueSafe(), a, p.getRegID2RaceIDDMap().get(a));
-                    }
-                    for (Integer a: rsuEventsToAdd){
-                        if (!adds.containsKey(a)) adds.put(a, new ArrayList());
-                        Registration r = new Registration(null, a, null, p);
-                        adds.get(a).add(r);
-                    }
-                }
+            });
+            if (! toBeDeleted.isEmpty()) partDAO.blockingRemoveParticipants(toBeDeleted);
+        } else {
+            logger.warn("syncToRSU(): {} participant(s) could not be sent to RSU and will be retried on the next sync: {}",
+                    failed.size(), failed.stream().map(p -> p.fullNameProperty().getValueSafe()).collect(Collectors.joining(", ")));
+            logger.debug("syncToRSU(): skipping the removal of participants with no races");
+        }
+
+        // Clear the rsuSyncNeeded flag for everyone that made it
+        pending.forEach(p -> {
+            if (!failed.contains(p) && Boolean.TRUE.equals(p.getRegSyncNeeded())) {
+                p.setRegSyncNeeded(false);
+                partDAO.updateParticipant(p);
             }
         });
 
-        logger.trace("swapRSUEvents(): participant scan finished: transfers: {} adds: {}",transfers.size(),adds.size());
-                
-        // Process the transfers, adds, and deletes
-        
+        return new PushOutcome(null, failed);
+    }
+
+    @FunctionalInterface
+    private interface BatchSender<T> {
+        /**
+         * Send one batch to RSU and apply the results. Returns null on success,
+         * otherwise the error. When the request failed, items that RSU did not
+         * act on (so they can be safely re-sent) go into retry; items that
+         * may or may not have been applied go into failed.
+         */
+        RSUError send(List<T> batch, List<T> retry, Set<Participant> failed);
+    }
+
+    /**
+     * Send the items in batches. If RSU rejects a batch because of the data
+     * in it, the items in that batch are re-sent one at a time so that a
+     * single bad record only holds up itself. Returns the error that stopped
+     * the run (credentials, RSU unavailable, ...) or null.
+     */
+    private <T> RSUError sendInBatches(String what, List<T> items, int batchSize, Function<T,Participant> who,
+            BatchSender<T> sender, Set<Participant> failed) {
+        for (int i = 0; i < items.size(); i += batchSize) {
+            List<T> batch = items.subList(i, Math.min(items.size(), i + batchSize));
+            List<T> retry = new ArrayList<>();
+            RSUError err = sender.send(batch, retry, failed);
+            if (err != null && err.isSystemic()) return err;
+            if (retry.isEmpty()) continue;
+
+            if (batch.size() > 1) {
+                logger.info("{}: RunSignUp rejected a batch of {} ({}). Sending them one at a time.", what, batch.size(), err);
+                for (T item : retry) {
+                    List<T> again = new ArrayList<>();
+                    RSUError itemErr = sender.send(List.of(item), again, failed);
+                    if (itemErr != null && itemErr.isSystemic()) return itemErr;
+                    if (!again.isEmpty()) {
+                        Participant p = who.apply(item);
+                        failed.add(p);
+                        logger.error("{}: RunSignUp rejected {}: {}", what, p.fullNameProperty().getValueSafe(),
+                                itemErr == null ? "unknown error" : itemErr.userMessage());
+                    }
+                }
+            } else {
+                Participant p = who.apply(batch.getFirst());
+                failed.add(p);
+                logger.error("{}: RunSignUp rejected {}: {}", what, p.fullNameProperty().getValueSafe(),
+                        err == null ? "unknown error" : err.userMessage());
+            }
+        }
+        return null;
+    }
+
+    /**
+     * POST a form to /race/{raceID}{path}. The request JSON is URL encoded.
+     */
+    private RSUHttp.Result postToRSU(String path, String formPrefix, JSONObject request) {
+        StringBuilder rsuURL = new StringBuilder();
+        rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID).append(path);
+
+        String json = request.toString();
+        String form = formPrefix + "&request_format=json&request=" + URLEncoder.encode(json, StandardCharsets.UTF_8);
+
+        // log it now before we tack on the key and secret
+        logger.debug("RSU POST {}: {}", rsuURL, formPrefix);
+        logger.trace("RSU POST request: {}", json);
+
+        HttpRequest httpRequest = authorizedRequest(rsuURL, currentAuth())
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .POST(HttpRequest.BodyPublishers.ofString(form))
+                .build();
+        RSUHttp.Result result = RSUHttp.send(httpRequest);
+        logger.debug("RSU POST {} response: HTTP {} {}", path, result.status(), result.error() == null ? "" : result.error());
+        logger.trace("RSU POST {} response body: {}", path, result.body());
+        return result;
+    }
+
+    private static JSONObject parseObject(String body) {
+        try {
+            return new JSONObject(body);
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    /**
+     * The participant JSON sent to RSU for both updates and adds
+     */
+    private static JSONObject participantJSON(Participant part) {
+        JSONObject pData = new JSONObject();
+
+        // if the bib is blank, a dupe, or does not have any digits, send a null bib
+        if (part.getBib().isBlank() || part.getBib().startsWith("Dupe") || ! part.getBib().matches("\\d+")) pData.put("bib_num", JSONObject.NULL);
+        else pData.put("bib_num",Integer.parseInt(part.getBib().replaceAll("\\D", "")));
+
+        JSONObject uData = new JSONObject();
+        uData.put("first_name",part.getFirstName());
+        uData.put("last_name",part.getLastName());
+        if (part.getMiddleName().isBlank()) uData.put("middle_name",JSONObject.NULL);
+        else uData.put("middle_name",part.getMiddleName());
+        uData.put("gender",part.getSex());
+
+        JSONObject aData = new JSONObject();
+        aData.put("city",part.getCity());
+        aData.put("state",part.getState());
+        aData.put("country_code", part.getCountry());
+        uData.put("address",aData);
+
+        if (part.getBirthday() == null || part.getBirthday().isBlank()) uData.put("dob",JSONObject.NULL);
+        else uData.put("dob",part.getBirthday());
+        pData.put("user",uData);
+
+        pData.put("age",part.getAge());
+        return pData;
+    }
+
+    // A participant update for one RSU registration
+    private record RegUpdate(Integer regID, Participant participant) { }
+
+    /**
+     * Send the attribute changes for the pending participants to RSU.
+     * Returns the error that stopped the push, or null. Participants that
+     * RSU rejected are added to failed.
+     */
+    private RSUError updateParticipants(List<Participant> pending, Set<Participant> failed){
+        logger.trace("Entering RunSignUpDAO::updateParticipants()...");
+
+        // RSU event id -> registrations to update
+        Map<Integer,List<RegUpdate>> updatesMap = new LinkedHashMap<>();
+        pending.forEach(part -> {
+            logger.debug("Syncing {} to RSU with {} registrations...",part.fullNameProperty().getValueSafe(), part.getRegID2RaceIDDMap().size());
+            part.getRegID2RaceIDDMap().forEach((regID, eventID) ->
+                    updatesMap.computeIfAbsent(eventID, k -> new ArrayList<>()).add(new RegUpdate(regID, part)));
+        });
+
+        if (updatesMap.isEmpty()) {
+            logger.debug("RSUSync: No pending updates");
+            return null;
+        }
+
+        for (Map.Entry<Integer,List<RegUpdate>> e : updatesMap.entrySet()) {
+            Integer event = e.getKey();
+            logger.debug("Updating {} registration(s) in RSU event {}", e.getValue().size(), event);
+
+            RSUError err = sendInBatches("RSU update", e.getValue(), UPDATE_BATCH_SIZE, RegUpdate::participant,
+                    (batch, retry, batchFailed) -> {
+                        JSONArray participants = new JSONArray();
+                        batch.forEach(u -> participants.put(participantJSON(u.participant()).put("registration_id", u.regID())));
+
+                        RSUHttp.Result result = postToRSU("/participants?format=json",
+                                "event_id=" + event + "&restrict_potential_dup=T&clear_null_corrals=F",
+                                new JSONObject().put("participants", participants));
+                        if (result.ok()) return null;
+                        if (result.error().isSystemic()) return result.error();
+                        // Updates are safe to send again
+                        retry.addAll(batch);
+                        return result.error();
+                    }, failed);
+            if (err != null) return err;
+        }
+        return null;
+    }
+
+    /**
+     * Look for participants whose races no longer match their RSU
+     * registrations and move (transfer) or add them in RSU.
+     * Returns the error that stopped the push, or null. Participants that
+     * could not be moved or added are added to failed.
+     */
+    private RSUError swapRSUEvents(List<Participant> pending, Set<Participant> failed){
+
+        List<Registration> transfers = new ArrayList<>();
+        Map<Integer,List<Registration>> adds = new LinkedHashMap<>();
+
+        logger.trace("Starting swapRSUEvents()...");
+        // Look for folks whos registrations don't match their races
+        pending.forEach(p -> {
+            logger.debug("swapRSUEvents(): checking {}",p.fullNameProperty().getValueSafe());
+
+            List<Integer> regIDsToRemove = new ArrayList<>();
+            // A set: two waves in the same race should only add the event once
+            Set<Integer> rsuEventsToAdd = new LinkedHashSet<>();
+
+            // used to hold what races RSU thinks that we are in
+            Set<Race> races = new HashSet<>();
+
+            // Look for events to remove
+            for (Integer reg: p.getRegID2RaceIDDMap().keySet()){
+                logger.trace("Checking rsuRegID {} -> {}",reg,p.getRegID2RaceIDDMap().get(reg));
+                Integer rsuEventID = p.getRegID2RaceIDDMap().get(reg);
+                Integer pikaRaceID = rsuConfig.getRSUEventMap().get(rsuEventID);
+                Race race = (pikaRaceID == null || pikaRaceID.equals(-1)) ? null : raceDAO.getRaceByID(pikaRaceID);
+                if (race == null) {
+                    logger.warn("swapRSUEvents(): RSU RegID {} for {} is in RSU event {} which is not mapped to a Pika race. Skipping.",
+                            reg, p.fullNameProperty().getValueSafe(), rsuEventID);
+                    continue;
+                }
+                races.add(race); // we use this in the "events to add" below
+                logger.debug("Checking if we are still in {}...", race.getRaceName());
+                boolean isValid = false;
+                for(Integer w:p.getWaveIDs()) {
+                    if(Objects.equals(race.getID(), raceDAO.getWaveByID(w).getRace().getID())) isValid=true;
+                }
+                if (!isValid) regIDsToRemove.add(reg);
+            }
+
+            // Look for events to add
+            for(Integer i:p.getWaveIDs()){
+                Race race = raceDAO.getWaveByID(i).getRace();
+                logger.trace("Checking to see if we are registered for {} in RSU...",race.getRaceName());
+                if(! races.contains(race) ) {
+                    if (rsuConfig.getRSUEvent(race) == null ) logger.debug("We are registered for race {} but that is not mapped to any RSU Event!",race.getRaceName());
+                    else {
+                        rsuEventsToAdd.add(rsuConfig.getRSUEvent(race));
+                        logger.debug("We are NOT registered for {}, adding RSU event ID {} to the add list",race.getRaceName(), rsuConfig.getRSUEvent(race));
+                    }
+                } else logger.trace("We are alread registered for {}",race.getRaceName());
+            }
+
+            // Registration(Integer rsuRegID, Integer newRSUEventID, Integer newPikaRaceID, Participant participant)
+            List<Integer> eventsToAdd = new ArrayList<>(rsuEventsToAdd);
+            while(!regIDsToRemove.isEmpty() && !eventsToAdd.isEmpty()) {
+                transfers.add(new Registration(regIDsToRemove.removeFirst(), eventsToAdd.removeFirst(), null, p));
+            }
+            // RSU does not permit deleting registrations via the API.
+            // Leave any unpaired registrations in place.
+            for(Integer a: regIDsToRemove) {
+                logger.warn("swapRSUEvents(): {} is no longer in the race for RSU RegID {} (event {}), but RSU registrations cannot be removed via the API. Leaving it in place.",
+                        p.fullNameProperty().getValueSafe(), a, p.getRegID2RaceIDDMap().get(a));
+            }
+            for (Integer a: eventsToAdd){
+                adds.computeIfAbsent(a, k -> new ArrayList<>()).add(new Registration(null, a, null, p));
+            }
+        });
+
+        logger.debug("swapRSUEvents(): transfers: {} adds: {}", transfers.size(), adds.values().stream().mapToInt(List::size).sum());
+
         //////////////
         // Transfers
         // /Rest/Race/<raceID>/switch-participant-events
         //////////////
-       
-        
         if (!transfers.isEmpty()) {
-            JSONArray transfersJSONArray = new JSONArray();
-           
-            transfers.forEach(r -> {
-               JSONObject o = new JSONObject();
-               o.put("registration_id", r.rsuRegID);
-               o.put("new_event_id",r.newRSUEventID);
-               transfersJSONArray.put(o);
-            });
+            RSUError err = sendInBatches("RSU transfer", transfers, TRANSFER_BATCH_SIZE, Registration::participant,
+                    this::sendTransfers, failed);
+            if (err != null) return err;
+        }
 
-            JSONObject transfersPostData = new JSONObject();
-            transfersPostData.put("registrations", transfersJSONArray);
-            
-            StringBuilder rsuURL = new StringBuilder();
-            rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
-            rsuURL.append("/switch-participant-events?format=json");
-
-            // log it now before we tack on the key and secret
-            logger.debug("Swap Participant request for race_id={}: {}", rsuConfig.rsuRaceID, rsuURL.toString());
-
-            StringBuilder postString = new StringBuilder();
-            postString.append("race_id=").append(rsuConfig.rsuRaceID);
-            postString.append("&transfer_bibs=T&request_format=json");
-            postString.append("&request=").append(transfersPostData.toString());
-
-
-            logger.debug("Transfer Participant request for race_id={}\n {}", rsuConfig.rsuRaceID,postString.toString());
-            HttpRequest request = authorizedRequest(rsuURL, currentAuth())
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .POST(HttpRequest.BodyPublishers.ofString(postString.toString()))
-                    .build();
-            request.bodyPublisher().get().toString();
-            HttpClient client = HttpClient.newHttpClient();
-            try {
-                HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                if (response.statusCode() == 200) {
-                    // TODO: Look for error response because RSU sends them with 200's :-/ 
-                    logger.trace("RAW RSU switch-participant response.body(): {}",response.body());
-                    // pull in the response to snag the new registration ID's
-                    // and then update the participant records
-                    // RSU returns the new registration ids in the same order as the request
-                    // (the registration id changes on a switch). If anything looks off we keep
-                    // the existing mappings rather than guess.
-                    try {
-                        JSONObject rsuResponse = new JSONObject(response.body());
-                        logger.trace("RSU switch-participant Response: {} ",rsuResponse.toString(4));
-                        if (rsuResponse.has("error") || rsuResponse.has("error_details")) {
-                            isOK = false;
-                            logger.error("RSU switch-participant-events returned an error: {}", response.body());
-                        } else if (!rsuResponse.has("participants")) {
-                            isOK = false;
-                            logger.error("RSU switch-participant-events returned no participants for {} transfers: {}", transfers.size(), response.body());
-                        } else {
-                            JSONArray results = rsuResponse.getJSONArray("participants");
-                            logger.trace(results.toString(4));
-
-                            if (results.length() != transfers.size()) {
-                                isOK = false;
-                                logger.error("RSU switch-participant-events: sent {} transfers but got {} results back. Not updating registration ids.", transfers.size(), results.length());
-                            } else {
-                                for (int j = 0; j < results.length(); j++) {
-                                    Integer newRegID = results.getJSONObject(j).getInt("registration_id");
-                                    Registration r = transfers.get(j);
-                                    Participant p = r.participant;
-                                    if (!newRegID.equals(r.rsuRegID)) p.getRegID2RaceIDDMap().remove(r.rsuRegID);
-                                    p.getRegID2RaceIDDMap().put(newRegID,r.newRSUEventID);
-                                    logger.debug("RSU Switch Event: Old rsuID: {} New rsuID: {} New EventID: {} Participant: {}", r.rsuRegID, newRegID, r.newRSUEventID, p.fullNameProperty().getValueSafe());
-                                    partDAO.updateParticipant(p);
-                                }
-                            }
-                        }
-                    } catch (Exception e){
-                        isOK = false;
-                        logger.error("Exception in RSU participant transfer: {} Response: {}",e.getMessage(), response.body(), e);
-                    }
-
-                } else {
-                    logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
-                    isOK = false;
-                    // TODO: Alert Dialog Box
-                }
-            } catch (Exception ex) {
-                logger.warn("Exception in removeDeletedParticipants: {}", ex.getMessage(),ex);
-                isOK = false;
-                // TODO: Alert Dialog Box
-            }
-
-        } 
-        
-        
-        
-        
         //////////////
         // Adds
         //////////////
-        Map<Integer,JSONArray> updatesMap = new HashMap();
-        
-        // Get any registrations that need to be synced up
+        for (Map.Entry<Integer,List<Registration>> e : adds.entrySet()) {
+            Integer event = e.getKey();
+            logger.debug("Adding {} participants to RSU EventID {}", e.getValue().size(), event);
+            RSUError err = sendInBatches("RSU add", e.getValue(), ADD_BATCH_SIZE, Registration::participant,
+                    (batch, retry, batchFailed) -> sendAdds(event, batch, retry, batchFailed), failed);
+            if (err != null) return err;
+        }
 
-        // if we have stuff to sync, upload them
-        if (!adds.isEmpty()) {
-            for(Integer rsuEventID:adds.keySet()){
-                if (! adds.get(rsuEventID).isEmpty()) {
-                    List<Registration> regs = adds.get(rsuEventID);
-                    logger.debug("Adding {} participants to RSU EventID {}",regs.size(),rsuEventID);
+        logger.trace("swapRSUEvents complete. ");
+        return null;
+    }
 
+    private RSUError sendTransfers(List<Registration> batch, List<Registration> retry, Set<Participant> failed) {
+        JSONArray transfersJSONArray = new JSONArray();
+        batch.forEach(r -> {
+            JSONObject o = new JSONObject();
+            o.put("registration_id", r.rsuRegID());
+            o.put("new_event_id",r.newRSUEventID());
+            transfersJSONArray.put(o);
+        });
 
-                    for(Registration reg:regs){
-                        Participant part = reg.participant;
-                        JSONObject pData = new JSONObject();
-                        if (part.getRegUserID() != null && part.getRegUserID() > 0) pData.put("user_id", part.getRegUserID());
+        RSUHttp.Result result = postToRSU("/switch-participant-events?format=json",
+                "race_id=" + rsuConfig.rsuRaceID + "&transfer_bibs=T",
+                new JSONObject().put("registrations", transfersJSONArray));
+        if (result.error() != null && result.error().isSystemic()) return result.error();
 
-                        // if the bib is blank, a dupe, or does not have any digits, send a null bib
-                        if (part.getBib().isBlank() || part.getBib().startsWith("Dupe") || ! part.getBib().matches("\\d+")) pData.put("bib_num", JSONObject.NULL);
-                        else pData.put("bib_num",Integer.parseInt(part.getBib().replaceAll("\\D", "")));  
+        JSONObject rsuResponse = parseObject(result.body());
+        JSONArray results = rsuResponse == null ? null : rsuResponse.optJSONArray("participants");
 
-                        JSONObject uData = new JSONObject();
-                        uData.put("first_name",part.getFirstName());
-                        
-                        uData.put("last_name",part.getLastName());
-                        uData.put("gender",part.getSex());
-                        if (part.getMiddleName().isBlank()) uData.put("middle_name",JSONObject.NULL);
-                        else uData.put("middle_name",part.getMiddleName());
+        if (results == null || results.isEmpty()) {
+            if (result.error() != null) {
+                // RSU rejected the request and moved no one
+                retry.addAll(batch);
+                return result.error();
+            }
+            batch.forEach(r -> failed.add(r.participant()));
+            logger.error("RSU switch-participant-events returned no participants for {} transfers: {}", batch.size(), result.body());
+            return RSUError.unexpected(result.status(), result.body());
+        }
 
-                        JSONObject aData = new JSONObject();
-                        aData.put("city",part.getCity());
-                        aData.put("state",part.getState());
-                        aData.put("country_code", part.getCountry());
-                        uData.put("address",aData);
-                        pData.put("user",uData);
+        // RSU returns the new registration ids in the same order as the request
+        // (the registration id changes on a switch). If anything looks off we keep
+        // the existing mappings rather than guess.
+        if (results.length() != batch.size()) {
+            batch.forEach(r -> failed.add(r.participant()));
+            logger.error("RSU switch-participant-events: sent {} transfers but got {} results back. Not updating registration ids. Check these participants in RSU: {}",
+                    batch.size(), results.length(), batch.stream().map(r -> r.participant().fullNameProperty().getValueSafe()).collect(Collectors.joining(", ")));
+            return RSUError.unexpected(result.status(), "transfer count mismatch");
+        }
 
-                        pData.put("age",part.getAge());
-                        if (part.getBirthday() == null || part.getBirthday().isBlank()) uData.put("dob",JSONObject.NULL);
-                        else uData.put("dob",part.getBirthday());
+        if (result.error() != null) logger.warn("RSU switch-participant-events returned {} along with the new registrations", result.error());
+        for (int j = 0; j < results.length(); j++) {
+            Integer newRegID = results.getJSONObject(j).getInt("registration_id");
+            Registration r = batch.get(j);
+            Participant p = r.participant();
+            if (!newRegID.equals(r.rsuRegID())) p.getRegID2RaceIDDMap().remove(r.rsuRegID());
+            p.getRegID2RaceIDDMap().put(newRegID,r.newRSUEventID());
+            logger.debug("RSU Switch Event: Old rsuID: {} New rsuID: {} New EventID: {} Participant: {}", r.rsuRegID(), newRegID, r.newRSUEventID(), p.fullNameProperty().getValueSafe());
+            partDAO.updateParticipant(p);
+        }
+        return null;
+    }
 
+    private RSUError sendAdds(Integer event, List<Registration> batch, List<Registration> retry, Set<Participant> failed) {
+        JSONArray participants = new JSONArray();
+        batch.forEach(reg -> {
+            Participant part = reg.participant();
+            JSONObject pData = participantJSON(part);
+            if (part.getRegUserID() != null && part.getRegUserID() > 0) pData.put("user_id", part.getRegUserID());
+            participants.put(pData);
+        });
 
-                        if (!updatesMap.containsKey(rsuEventID)) {
-                            updatesMap.put(rsuEventID, new JSONArray());
-                        }
-                        updatesMap.get(rsuEventID).put(pData);
-                        logger.trace("update participants: Event id: {} pData: {}",rsuEventID,pData.toString(4));
+        RSUHttp.Result result = postToRSU("/participants?format=json",
+                "event_id=" + event + "&restrict_potential_dup=F&clear_null_corrals=F",
+                new JSONObject().put("participants", participants));
+        if (result.error() != null && result.error().isSystemic()) {
+            if (result.response() == null) {
+                logger.warn("RSU Add: no response from RSU for {} add(s) to event {}. They may have been added; they will be sent again on the next sync: {}",
+                        batch.size(), event, batch.stream().map(r -> r.participant().fullNameProperty().getValueSafe()).collect(Collectors.joining(", ")));
+            }
+            return result.error();
+        }
+
+        JSONObject rsuResponse = parseObject(result.body());
+        JSONArray created = rsuResponse == null ? null : rsuResponse.optJSONArray("participants");
+
+        if (created == null || created.isEmpty()) {
+            // Nothing was created
+            if (batch.size() == 1 && rsuResponse != null && rsuResponse.has("error_details")) {
+                // Look for a regID match (517) for this single participant
+                Participant part = batch.getFirst().participant();
+                JSONArray rsuError = rsuResponse.optJSONArray("error_details");
+                for (int j = 0; rsuError != null && j < rsuError.length(); j++) {
+                    JSONObject rsuErr = rsuError.optJSONObject(j);
+                    if (rsuErr != null && rsuErr.optInt("error_code") == 517 && rsuErr.optString("detailed_desc").matches("^\\d+$")) { // reg id match
+                        Integer matchRegID = Integer.valueOf(rsuErr.optString("detailed_desc"));
+                        logger.debug("RSU Add: {} matched existing RegID {} in event {}", part.fullNameProperty().getValueSafe(), matchRegID, event);
+                        part.getRegID2RaceIDDMap().put(matchRegID, event);
+                        partDAO.updateParticipant(part);
+                        return null;
                     }
                 }
             }
+            if (result.error() != null) {
+                retry.addAll(batch);
+                return result.error();
+            }
+            batch.forEach(r -> failed.add(r.participant()));
+            logger.error("RSU Add: unexpected response adding {} participant(s) to RSU event {}: {}", batch.size(), event, result.body());
+            return RSUError.unexpected(result.status(), result.body());
+        }
 
+        if (result.error() != null) logger.warn("RSU Add: RSU returned {} along with {} new registration(s)", result.error(), created.length());
 
-            if (updatesMap.isEmpty()) {
-                logger.debug("RSUSync: No pending uploads");
-            } else {
-                for(Integer event: updatesMap.keySet()){
-                    // Send each add as its own request so that the response (new
-                    // registration id or error) maps unambiguously to one participant.
-                    // RSU does not document per-item positions in batch error responses.
-                    JSONArray eventAdds = updatesMap.get(event);
-                    List<Registration> a = adds.get(event);
-                    for (int idx = 0; idx < eventAdds.length(); idx++) {
-                        Participant part = a.get(idx).participant;
+        // Map the new registrations back to the participants. RSU returns them
+        // in request order; check the names where RSU includes them.
+        boolean inOrder = created.length() == batch.size();
+        for (int j = 0; inOrder && j < created.length(); j++) {
+            if (!namesMatch(created.optJSONObject(j), batch.get(j).participant())) inOrder = false;
+        }
 
-                        StringBuilder rsuURL = new StringBuilder();
-                        rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
-                        rsuURL.append("/participants?format=json");
-
-                        // log it now before we tack on the key and secret
-                        logger.debug("Add participant request for race_id={} and event_id={} for {}: {}", rsuConfig.rsuRaceID, event, part.fullNameProperty().getValueSafe(), rsuURL.toString());
-
-                        JSONObject postData = new JSONObject();
-                        postData.put("participants", new JSONArray().put(eventAdds.get(idx)));
-
-                        StringBuilder postString = new StringBuilder();
-                        postString.append("event_id=").append(event);
-                        postString.append("&restrict_potential_dup=F&clear_null_corrals=F&request_format=json");
-                        postString.append("&request=").append(postData.toString());
-
-                        logger.debug("Add Participant request for race_id={} and event_id={}: {} \n {}", rsuConfig.rsuRaceID, event ,postString.toString());
-                        HttpRequest request = authorizedRequest(rsuURL, currentAuth())
-                                .header("Content-Type", "application/x-www-form-urlencoded")
-                                .POST(HttpRequest.BodyPublishers.ofString(postString.toString()))
-                                .build();
-                        HttpClient client = HttpClient.newHttpClient();
-                        try {
-                            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-                            if (response.statusCode() == 200) {
-                                logger.debug("RSU add Participants Response: {}",response.body());
-                                JSONObject rsuResponse = new JSONObject(response.body());
-
-                                if (rsuResponse.has("participants") && rsuResponse.getJSONArray("participants").length() == 1) {
-                                    Integer newRegID = rsuResponse.getJSONArray("participants").getJSONObject(0).getInt("registration_id");
-                                    part.getRegID2RaceIDDMap().put(newRegID, event);
-                                    partDAO.updateParticipant(part);
-                                    logger.debug("RSU Add: {} added to RSU event {} with RegID {}", part.fullNameProperty().getValueSafe(), event, newRegID);
-                                } else if (rsuResponse.has("error_details")) {
-                                    // Look for a regID match (517) for this single participant
-                                    JSONArray rsuError = rsuResponse.getJSONArray("error_details");
-                                    boolean matched = false;
-                                    for (int j = 0; j < rsuError.length(); j++) {
-                                        JSONObject rsuErr = rsuError.getJSONObject(j);
-                                        if (rsuErr.optInt("error_code") == 517 && rsuErr.optString("detailed_desc").matches("^\\d+$")) { // reg id match
-                                            Integer matchRegID = Integer.valueOf(rsuErr.optString("detailed_desc"));
-                                            logger.debug("RSU Add: {} matched existing RegID {} in event {}", part.fullNameProperty().getValueSafe(), matchRegID, event);
-                                            part.getRegID2RaceIDDMap().put(matchRegID, event);
-                                            partDAO.updateParticipant(part);
-                                            matched = true;
-                                        }
-                                    }
-                                    if (!matched) {
-                                        logger.error("RSU Add: error adding {} to RSU event {}: {}", part.fullNameProperty().getValueSafe(), event, response.body());
-                                        isOK = false;
-                                    }
-                                } else {
-                                    logger.error("RSU Add: unexpected response adding {} to RSU event {}: {}", part.fullNameProperty().getValueSafe(), event, response.body());
-                                    isOK = false;
-                                }
-                            } else {
-                                logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
-                                isOK = false;
-                            }
-                        } catch (Exception ex) {
-                            logger.warn("Exception in swapRSUEvents adds: {}",ex.getMessage(),ex);
-                            isOK = false;
-                        }
-                    }
+        List<Registration> unmatched = new ArrayList<>(batch);
+        if (inOrder) {
+            for (int j = 0; j < created.length(); j++) {
+                applyAdd(batch.get(j).participant(), created.getJSONObject(j), event);
+            }
+            unmatched.clear();
+        } else {
+            // Fall back to matching on the name, but only when it is unambiguous
+            for (int j = 0; j < created.length(); j++) {
+                JSONObject c = created.optJSONObject(j);
+                if (c == null || c.optJSONObject("user") == null) continue;
+                List<Registration> matches = unmatched.stream().filter(r -> namesMatch(c, r.participant())).toList();
+                if (matches.size() == 1) {
+                    applyAdd(matches.getFirst().participant(), c, event);
+                    unmatched.remove(matches.getFirst());
                 }
             }
         }
 
-        logger.trace("swapRSUEvents complete. ");
-        return isOK;
-        
+        if (!unmatched.isEmpty()) {
+            // These may or may not exist in RSU now. Don't re-send them in this
+            // run; flag them for the user to check.
+            unmatched.forEach(r -> failed.add(r.participant()));
+            logger.error("RSU Add: unable to match {} of {} new RSU registration(s) in event {}. Check these participants in RSU before the next sync: {}",
+                    unmatched.size(), batch.size(), event,
+                    unmatched.stream().map(r -> r.participant().fullNameProperty().getValueSafe()).collect(Collectors.joining(", ")));
+            return RSUError.unexpected(result.status(), "unmatched registrations");
+        }
+        return null;
     }
-    
+
+    private void applyAdd(Participant part, JSONObject created, Integer event) {
+        Integer newRegID = created.getInt("registration_id");
+        part.getRegID2RaceIDDMap().put(newRegID, event);
+        partDAO.updateParticipant(part);
+        logger.debug("RSU Add: {} added to RSU event {} with RegID {}", part.fullNameProperty().getValueSafe(), event, newRegID);
+    }
+
+    /**
+     * True if the names in the RSU registration match the participant, or
+     * if RSU did not return the names.
+     */
+    private static boolean namesMatch(JSONObject created, Participant p) {
+        if (created == null) return false;
+        if (!created.has("registration_id")) return false;
+        JSONObject user = created.optJSONObject("user");
+        if (user == null || !user.has("first_name") || !user.has("last_name")) return true;
+        return user.optString("first_name").strip().equalsIgnoreCase(p.getFirstName().strip())
+                && user.optString("last_name").strip().equalsIgnoreCase(p.getLastName().strip());
+    }
+
     // NOTE: This works but is very dangerous. 
     // We should popup a notice when folks try to remove a participant
     // that they need to go to RSU to do it. 
@@ -1186,139 +1346,6 @@ public class RunSignUpDAO {
 //        
 //    }
     
-    public Boolean updateParticipants(){
-        logger.trace("Entering RunSignUpDAO::updateParticipants()...");
-        ParticipantDAO pDAO = ParticipantDAO.getInstance();
-        //RaceDAO rDAO = RaceDAO.getInstance();
-        
-        BooleanProperty noIssues = new SimpleBooleanProperty(true);
-        
-        Map<Integer,JSONArray> updatesMap = new HashMap();
-        
-        // Get any registrations that need to be synced up
-
-        // if we have stuff to sync, upload them
-        pDAO.listParticipants().forEach(part -> { 
-            if (part.getRegSyncNeeded()) { 
-                logger.debug("Syncing {} to RSU with {} registrations...",part.fullNameProperty().getValueSafe(), part.getRegID2RaceIDDMap().size());
-                // Invert the regID -> eventID map
-                //Map<Integer,Integer> event2RegMap = new HashMap();
-                //part.getRegID2RaceIDDMap().keySet().forEach(reg -> event2RegMap.put(part.getRegID2RaceIDDMap().get(reg), reg));
-
-                for(Integer regID:part.getRegID2RaceIDDMap().keySet()){
-                    JSONObject pData = new JSONObject();
-                    pData.put("registration_id", regID);
-
-                    // if the bib is blank, a dupe, or does not have any digits, send a null bib
-                    if (part.getBib().isBlank() || part.getBib().startsWith("Dupe") || ! part.getBib().matches("\\d+")) pData.put("bib_num", JSONObject.NULL);
-                    else pData.put("bib_num",Integer.parseInt(part.getBib().replaceAll("\\D", "")));  
-
-                    JSONObject uData = new JSONObject();
-                    uData.put("first_name",part.getFirstName());
-                    uData.put("last_name",part.getLastName());
-                    if (part.getMiddleName().isBlank()) uData.put("middle_name",JSONObject.NULL);
-                    else uData.put("middle_name",part.getMiddleName());
-                    uData.put("gender",part.getSex());
-
-                    JSONObject aData = new JSONObject();
-                    aData.put("city",part.getCity());
-                    aData.put("state",part.getState());
-                    aData.put("country_code", part.getCountry());
-                    uData.put("address",aData);
-                    pData.put("user",uData);
-
-                    pData.put("age",part.getAge());
-                    if (part.getBirthday() == null || part.getBirthday().isBlank()) uData.put("dob",JSONObject.NULL);
-                    else uData.put("dob",part.getBirthday());
-
-
-                    Integer eventID = part.getRegID2RaceIDDMap().get(regID);
-                    if (!updatesMap.containsKey(eventID)) {
-                        updatesMap.put(eventID, new JSONArray());
-                        //updatedParticipantsMap.put(eventID, new ArrayList());
-                    }
-                    updatesMap.get(eventID).put(pData);
-                    logger.trace("update participants: Event id: {} pData: {}",eventID,pData.toString(4));
-                    //updatedParticipantsMap.get(eventID).add(part);
-                }
-            }
-        });
-       
-
-        if (updatesMap.isEmpty()) {
-            logger.debug("RSUSync: No pending uploads");
-        } else {
-            for(Integer event: updatesMap.keySet()){
-                StringBuilder rsuURL = new StringBuilder();
-                rsuURL.append(RSUConfig.API_BASE_URL).append("/race/").append(rsuConfig.rsuRaceID);
-                rsuURL.append("/participants?format=json");
-
-                // log it now before we tack on the key and secret
-                logger.debug("Participant request for race_id={} and event_id={}: {}", rsuConfig.rsuRaceID, event, rsuURL.toString());
-
-                JSONObject postData = new JSONObject();
-                postData.put("participants", updatesMap.get(event));
-
-                StringBuilder postString = new StringBuilder();
-                postString.append("event_id=").append(event);
-                postString.append("&restrict_potential_dup=T&clear_null_corrals=F&request_format=json");
-                postString.append("&request=").append(postData.toString());
-
-
-                logger.debug("Update Participant request for race_id={} and event_id={}: {} \n {}", rsuConfig.rsuRaceID, event ,postString.toString());
-                HttpRequest request = authorizedRequest(rsuURL, currentAuth())
-                        .header("Content-Type", "application/x-www-form-urlencoded")
-                        .POST(HttpRequest.BodyPublishers.ofString(postString.toString()))
-                        .build();
-                request.bodyPublisher().get().toString();
-                HttpClient client = HttpClient.newHttpClient();
-                try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
-
-                    if (response.statusCode() == 200) {
-                        // TODO: Catch restrict_potential_dup issues
-                        logger.debug("RSU updateParticipants Response: {}",response.body());
-                        // RSU can return errors with a 200
-                        try {
-                            JSONObject rsuResponse = new JSONObject(response.body());
-                            if (rsuResponse.has("error") || rsuResponse.has("error_details")) {
-                                logger.warn("RSU updateParticipants returned an error for event {}: {}", event, response.body());
-                                noIssues.set(false);
-                            }
-                        } catch (Exception jex) {
-                            logger.warn("RSU updateParticipants: unable to parse the response for event {}: {}", event, response.body());
-                            noIssues.set(false);
-                        }
-                    } else {
-                        logger.warn("RSU error Response of {} {}",response.statusCode(),RSUError.from(response));
-                        noIssues.set(false);
-                    }
-                } catch (Exception ex) {
-                    logger.warn("Exception in updateParticipants: {}",ex.getMessage(),ex);
-                    noIssues.set(false);
-                }
-            }
-        }
-            
-       
-        
-//        // if no issues, clear the rsuSyncNeeded flag
-//        
-//        if (noIssues.get()){
-//            pDAO.listParticipants().forEach(p -> {
-//                if (p.getRegSyncNeeded()){
-//                    p.setRegSyncNeeded(false);
-//                    pDAO.updateParticipant(p);
-//                }
-//            });
-//        } else {
-//            logger.warn("Error in pushing data to RSU!. Not clearing rsuSyncNeeded flag!");
-//        }
-        
-        return noIssues.getValue();
-
-    }
-
     public void showSetupWizard() {
         
         // pre-wizzard warning
@@ -1825,10 +1852,10 @@ public class RunSignUpDAO {
                 HttpRequest request = authorizedRequest(requestURL, wizardAuth(setupData))
                         .build();
 
-                HttpClient client = HttpClient.newHttpClient();
-
                 try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                    RSUHttp.Result result = RSUHttp.send(request);
+                    if (result.response() == null) throw new java.io.IOException(result.error().userMessage());
+                    HttpResponse<String> response = result.response();
                     logger.debug("RSU Response: {} ", response.body());
 
                     if (response.statusCode() == 200) {
@@ -1992,10 +2019,10 @@ public class RunSignUpDAO {
                 HttpRequest request = authorizedRequest(requestURL, wizardAuth(setupData))
                         .build();
 
-                HttpClient client = HttpClient.newHttpClient();
-
                 try {
-                    HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+                    RSUHttp.Result result = RSUHttp.send(request);
+                    if (result.response() == null) throw new java.io.IOException(result.error().userMessage());
+                    HttpResponse<String> response = result.response();
                     logger.debug("RSU Response: {} ", response.body());
 
                     if (response.statusCode() == 200) {
@@ -2464,6 +2491,7 @@ public class RunSignUpDAO {
     record RSUAuth(String type, String key, String secret, String accessToken, String tempKey, String tempSecret, RSUCaller caller) { }
 
     private long lastForcedRefresh = 0L;
+    private long lastFailedRefresh = 0L;
     private boolean reauthAlertShown = false;
 
     private static boolean isAPIKeyLogin(String type) {
@@ -2570,6 +2598,13 @@ public class RunSignUpDAO {
 
         if (!force && haveToken && remaining > 86400) return true;
 
+        // If a refresh just failed and the current token still works, don't
+        // try again on every request
+        if (!force && haveToken && remaining > 0 && now - lastFailedRefresh < 300) {
+            logger.trace("RSU OAuth: skipping refresh, the last attempt failed {}s ago", now - lastFailedRefresh);
+            return true;
+        }
+
         if (force && now - lastForcedRefresh < 60) {
             logger.debug("RSU OAuth: forced refresh skipped, last forced refresh was {}s ago", now - lastForcedRefresh);
             return haveToken;
@@ -2588,6 +2623,7 @@ public class RunSignUpDAO {
             return true;
         } catch (Exception ex) {
             logger.error("RSU OAuth: unable to refresh the access token: {}", ex.getMessage());
+            lastFailedRefresh = now;
             if (!force && haveToken && remaining > 0) {
                 logger.debug("RSU OAuth: refresh failed but the current access token is still valid for {}s", remaining);
                 return true;
@@ -2645,7 +2681,12 @@ public class RunSignUpDAO {
 
         HttpRequest request = authorizedRequest(requestURL, auth).build();
         try {
-            HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+            RSUHttp.Result result = RSUHttp.send(request);
+            if (result.response() == null) {
+                logger.error("Error in RSU Login: {}", result.error());
+                return result.error().userMessage();
+            }
+            HttpResponse<String> response = result.response();
             logger.debug("RSU login check response status {}: {}", response.statusCode(), response.body());
 
             // RSU returns errors either as an HTTP error (e.g. a 400 for
@@ -2688,10 +2729,10 @@ public class RunSignUpDAO {
                 .POST(HttpRequest.BodyPublishers.ofString(postData.toString()))
                 .build();
 
-        HttpClient client = HttpClient.newHttpClient();
-
         try {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            RSUHttp.Result result = RSUHttp.send(request);
+            if (result.response() == null) throw new java.io.IOException(result.error().userMessage());
+            HttpResponse<String> response = result.response();
 
             if (response.statusCode() == 200) {
                 JSONObject rsuResponse = new JSONObject(response.body());

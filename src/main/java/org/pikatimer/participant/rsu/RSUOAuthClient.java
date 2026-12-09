@@ -23,7 +23,6 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
-import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
@@ -206,7 +205,9 @@ public class RSUOAuthClient {
                 .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
                 .build();
 
-        HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
+        RSUHttp.Result result = RSUHttp.send(request);
+        HttpResponse<String> response = result.response();
+        if (response == null) throw new OAuthException("RunSignUp token request failed: " + result.error().userMessage());
         logger.debug("RSU OAuth: token response status {}", response.statusCode());
 
         if (response.statusCode() != 200) {
@@ -267,9 +268,10 @@ public class RSUOAuthClient {
                 HttpRequest request = (caller == null ? RSUCaller.NONE : caller).newRequest(url)
                         .header("Authorization", "Bearer " + accessToken)
                         .build();
-                HttpResponse<String> response = HttpClient.newHttpClient().send(request, HttpResponse.BodyHandlers.ofString());
-                logger.debug("RSU OAuth: user lookup {} -> status {}", url, response.statusCode());
-                if (response.statusCode() == 200) {
+                RSUHttp.Result lookup = RSUHttp.send(request);
+                HttpResponse<String> response = lookup.response();
+                logger.debug("RSU OAuth: user lookup {} -> status {}", url, lookup.status());
+                if (lookup.ok()) {
                     JSONObject json = new JSONObject(response.body());
                     JSONObject user = json.optJSONObject("user") != null ? json.getJSONObject("user") : json;
                     String email = user.optString("email", "");
@@ -278,7 +280,7 @@ public class RSUOAuthClient {
                     logger.debug("RSU OAuth: resolved user: {}", result);
                     if (!result.isBlank()) return result;
                 } else {
-                    logger.debug("RSU OAuth: user lookup failed: {}", response.body());
+                    logger.debug("RSU OAuth: user lookup failed: {}", lookup.error());
                 }
             }
             // fall back to any identifying claim in the token itself

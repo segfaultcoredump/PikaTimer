@@ -62,7 +62,8 @@ public class RSUConfig {
 
     // REST API base URL. As of Jan 1, 2027 RSU only accepts API calls on the
     // api.runsignup.com host (see https://runsignup.com/API/ChangeLog)
-    public static final String API_BASE_URL = "https://api.runsignup.com/rest";
+    // The pikatimer.rsu.apiBase system property overrides it for testing.
+    public static final String API_BASE_URL = System.getProperty("pikatimer.rsu.apiBase", "https://api.runsignup.com/rest");
 
     // Login Types (persisted in the rsuLoginType column)
     public static final String LOGIN_API_V1 = "API";        // legacy api_key / api_secret

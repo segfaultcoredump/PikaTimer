@@ -89,6 +89,37 @@ record RSUError(int status, int code, String message, String details) {
         return new RSUError(status, code, msg.strip(), details.toString());
     }
 
+    /**
+     * An error for a request that never got a response from RSU
+     * (connection refused, timeout, etc).
+     */
+    static RSUError network(String message) {
+        return new RSUError(0, 0, "Unable to reach RunSignUp: " + message, "");
+    }
+
+    static RSUError unexpected(int status, String body) {
+        String b = body == null ? "" : body.strip();
+        return new RSUError(status, 0, "Unexpected response from RunSignUp", b.length() > 200 ? b.substring(0, 200) + "..." : b);
+    }
+
+    /**
+     * True if trying the same request again later may work
+     * (rate limited, RSU temporarily unavailable, or a network problem).
+     */
+    boolean isRetryable() {
+        return status == 0 || status == 429 || status == 502 || status == 503 || status == 504;
+    }
+
+    /**
+     * True if the error is not specific to the data we sent, so every
+     * other request would fail the same way (bad credentials, rate limited,
+     * RSU down, no network). Callers should stop instead of carrying on
+     * through the rest of their work.
+     */
+    boolean isSystemic() {
+        return isCallerError() || isAuthError() || isRetryable() || status >= 500;
+    }
+
     boolean isCallerError() {
         return code == CODE_INVALID_CALLER;
     }

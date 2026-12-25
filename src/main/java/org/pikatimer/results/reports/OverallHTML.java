@@ -474,7 +474,12 @@ report +=   "   \"fnInitComplete\": function () {\n" +
                 if (dq) chars.append("<td >*****DQ****</td>"
                             + "<td>--</td>\n" +
                             " <td>--</td>" +  System.lineSeparator());
-                else if (dnf) chars.append("<td>***DNF***</td>"
+                else if (pr.getSplitOCO()) {
+                    chars.append("<td>***OCO***</td>"
+                            + "<td>--</td>\n" +
+                            " <td>--</td>" +  System.lineSeparator());
+                    if (pr.getChipFinish() == null) hideTime = true;
+                } else if (dnf) chars.append("<td>***DNF***</td>"
                             + "<td>--</td>\n" +
                             " <td>--</td>" +  System.lineSeparator());
                 else if (oco) chars.append("<td>***OCO***</td>"
@@ -549,6 +554,7 @@ report +=   "   \"fnInitComplete\": function () {\n" +
                 }
                 // chip time
                 if (dq) chars.append("<td>"+ pr.getParticipant().getNote() + "</td>" +  System.lineSeparator());
+                else if (pr.getSplitOCO()) chars.append("<td>"+(hideTime ? "" : DurationFormatter.durationToString(pr.getChipFinish(), dispFormat, roundMode) + " ") + "OCO at " + escapeHTML(pr.getOCOSplitName()) + "</td>" +  System.lineSeparator());
                 else if (! hideTime) chars.append("<td>"+DurationFormatter.durationToString(pr.getChipFinish(), dispFormat, roundMode)+ "</td>" +  System.lineSeparator());
                 else chars.append("<td>---</td>" +  System.lineSeparator());
 

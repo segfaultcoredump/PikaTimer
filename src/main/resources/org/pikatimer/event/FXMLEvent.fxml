@@ -57,7 +57,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                               <Font size="18.0" />
                            </font>
                         </Label>
-                        <TextField fx:id="eventTitle" maxWidth="1.7976931348623157E308" promptText="Event Name" HBox.hgrow="ALWAYS" />
+                        <TextField fx:id="eventTitle" maxWidth="1.7976931348623157E308" promptText="Race Name" HBox.hgrow="ALWAYS" />
                      </children>
                   </HBox>
                   <HBox alignment="CENTER_LEFT">

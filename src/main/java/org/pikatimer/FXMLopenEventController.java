@@ -169,9 +169,9 @@ public class FXMLopenEventController {
                             logger.error("Unable to open the event!", ex);
                             Platform.runLater(() -> {
                                 Alert alert = new Alert(AlertType.ERROR);
-                                alert.setTitle("Unable to Open Event");
-                                alert.setHeaderText("Unable to Open Event");
-                                alert.setContentText("We had an error opening the event.\nPlease make sure that this event\nis not open in another instance of PikaTimer.");
+                                alert.setTitle("Unable to Open Race");
+                                alert.setHeaderText("Unable to Open Race");
+                                alert.setContentText("We had an error opening the race.\nPlease make sure that this race\nis not open in another instance of PikaTimer.");
 
                                 alert.showAndWait();
                                 OpenHBox.setVisible(true);
@@ -228,6 +228,9 @@ public class FXMLopenEventController {
                                     primaryStage.setHeight(700);
                                     primaryStage.setX((primaryScreenBounds.getWidth() - primaryStage.getWidth())/2);  
                                     primaryStage.setY((primaryScreenBounds.getHeight() - primaryStage.getHeight())/2);
+                                    
+                                    // Now that there is something to put a question on top of
+                                    ((FXMLpikaController) loader.getController()).eventOpened();
                                 });
                                 
                                 //LoadingProgressBar.setProgress(0.95);
@@ -258,7 +261,7 @@ public class FXMLopenEventController {
     protected void openEvent(ActionEvent fxevent) throws IOException {
         final FileChooser fileChooser = new FileChooser();
         
-        fileChooser.setTitle("Open Event");
+        fileChooser.setTitle("Open Race");
         
         File lastEventFolder = new File(globalPrefs.get("PikaEventHome", System.getProperty("user.home")));
         if (!lastEventFolder.exists() ) {
@@ -273,7 +276,7 @@ public class FXMLopenEventController {
 
         fileChooser.setInitialDirectory(lastEventFolder); 
         fileChooser.getExtensionFilters().addAll(
-                new FileChooser.ExtensionFilter("PikaTimer Events", "*.pika"),
+                new FileChooser.ExtensionFilter("PikaTimer Races", "*.pika"),
                 new FileChooser.ExtensionFilter("All files", "*")
             );
         File file = fileChooser.showOpenDialog(rootGridPane.getScene().getWindow());
@@ -312,7 +315,7 @@ public class FXMLopenEventController {
     @FXML
     protected void newEvent(ActionEvent fxevent) {
         final FileChooser fileChooser = new FileChooser();
-        fileChooser.setTitle("Create New Event...");
+        fileChooser.setTitle("Create New Race...");
         File lastEventFolder = new File(globalPrefs.get("PikaEventHome", System.getProperty("user.home")));
         if (!lastEventFolder.exists() ) {
             // we have a problem
@@ -323,11 +326,11 @@ public class FXMLopenEventController {
         }
         fileChooser.setInitialDirectory(lastEventFolder); 
         //fileChooser.getExtensionFilters().add(
-        //        new FileChooser.ExtensionFilter("PikaTimer Events", "*.db") 
+        //        new FileChooser.ExtensionFilter("PikaTimer Races", "*.db") 
         //    );
         //fileChooser.setInitialFileName("*.pika");
         fileChooser.getExtensionFilters().addAll(
-                new FileChooser.ExtensionFilter("PikaTimer Events", "*.pika"),
+                new FileChooser.ExtensionFilter("PikaTimer Races", "*.pika"),
                 new FileChooser.ExtensionFilter("All files", "*")
             );
         File file = fileChooser.showSaveDialog(rootGridPane.getScene().getWindow());
@@ -337,11 +340,6 @@ public class FXMLopenEventController {
         }
     }
     
-    @FXML
-    protected void cloneEvent(ActionEvent fxevent) {
-        
-        
-    }
     
     @FXML
     protected void openLink(ActionEvent fxevent) {

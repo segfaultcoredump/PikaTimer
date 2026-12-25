@@ -35,7 +35,7 @@
                   <Font size="18.0" />
                </font>
             </Hyperlink>
-            <Label text="Released under the GLP v3 Open Source License " textAlignment="CENTER" wrapText="true">
+            <Label text="Released under the GPL v3 Open Source License " textAlignment="CENTER" wrapText="true">
                <font>
                   <Font name="System Bold" size="18.0" />
                </font>

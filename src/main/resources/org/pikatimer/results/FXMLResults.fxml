@@ -102,6 +102,12 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                                        </HBox.margin>
                                     </Label>
                                     <ChoiceBox fx:id="timeRoundingChoiceBox" prefWidth="80.0" />
+                                    <Label text="Rank by">
+                                       <padding>
+                                          <Insets left="5.0" />
+                                       </padding>
+                                    </Label>
+                                    <ChoiceBox fx:id="rankByChoiceBox" prefWidth="100.0" />
                                     <Label text="Pace Display Format">
                                        <padding>
                                           <Insets left="5.0" />
@@ -138,6 +144,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                                        </children>
                                     </HBox>
                                     <ProgressBar fx:id="autoUpdateProgressBar" maxWidth="1.7976931348623157E308" prefHeight="18.0" prefWidth="160.0" progress="0.0" />
+                                    <Label fx:id="autoUpdateStatusLabel" />
                                  </children>
                               </VBox>
                               <Label text="Report Destinations">
@@ -180,6 +187,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                            </font>
                         </Label>
                         <TextField fx:id="resultsSearchTextField" promptText="Search" />
+                        <Button fx:id="recalculateButton" mnemonicParsing="false" text="Recalculate All" />
                         <Label maxWidth="1.7976931348623157E308" HBox.hgrow="ALWAYS" />
                         <Label text="Started: ">
                            <font>

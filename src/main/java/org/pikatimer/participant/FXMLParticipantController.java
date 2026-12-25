@@ -22,6 +22,7 @@ import org.pikatimer.race.RaceDAO;
 import org.pikatimer.race.Wave;
 import org.pikatimer.race.WaveAssignment;
 import org.pikatimer.results.ResultsDAO;
+import org.pikatimer.timing.TimeOverride;
 import org.pikatimer.timing.TimingDAO;
 import org.pikatimer.util.AlphanumericComparator;
 import org.pikatimer.util.WaveStringConverter;
@@ -240,7 +241,7 @@ public class FXMLParticipantController  {
             swapBibs.setOnAction((ActionEvent event) -> {
                 List<Participant> swapMe = FXCollections.observableArrayList(participantTableView.getSelectionModel().getSelectedItems());
                 
-                if (swapMe.size() == 2) {
+                if (swapMe.size() == 2 && !swapMe.get(0).getBib().equals(swapMe.get(1).getBib())) {
                     String tmp = swapMe.get(1).getBib();
                     swapMe.get(1).setBib(swapMe.get(0).getBib());
                     swapMe.get(0).setBib(tmp);
@@ -259,6 +260,9 @@ public class FXMLParticipantController  {
                     if (rsuDAO.isSetup().get() ) {
                         rsuDAO.requestPush();
                     }
+                    
+                    // Each one now has the bib that the other one had
+                    offerToMoveOverrides(Map.of(swapMe.get(0).getBib(), swapMe.get(1).getBib(), swapMe.get(1).getBib(), swapMe.get(0).getBib()));
                 }
 		
             });
@@ -384,7 +388,7 @@ public class FXMLParticipantController  {
             }
             else raceColumn.visibleProperty().set(true);
             
-            if (RaceDAO.getInstance().listRaces().size() > 1) raceLabel.setText("Race");
+            if (RaceDAO.getInstance().listRaces().size() > 1) raceLabel.setText("Event");
             else raceLabel.setText("Wave");
             //});
         });
@@ -475,7 +479,7 @@ public class FXMLParticipantController  {
                     //Hang on, they entered something into the first or lalst name fields
                     if (!firstNameField.getText().isEmpty() || !lastNameField.getText().isEmpty()) {
                         Alert alert = new Alert(AlertType.INFORMATION);
-                        alert.setTitle("Bib Assignemtn Error");
+                        alert.setTitle("Bib Assignment Error");
                         alert.setHeaderText("Bib " + bibTextField.getText() + " is in use!");
                         alert.setContentText("This bib has already been assigned to " + participantDAO.getParticipantByBib(bibTextField.getText()).fullNameProperty().getValueSafe());
                         alert.showAndWait();
@@ -497,7 +501,7 @@ public class FXMLParticipantController  {
                     if (participantDAO.getParticipantByBib(bibTextField.getText()) != null) {
                         //Error Alert
                         Alert alert = new Alert(AlertType.INFORMATION);
-                        alert.setTitle("Bib Assignemtn Error");
+                        alert.setTitle("Bib Assignment Error");
                         alert.setHeaderText("Bib " + bibTextField.getText() + " is in use!");
                         alert.setContentText("This bib has already been assigned to " + participantDAO.getParticipantByBib(bibTextField.getText()).fullNameProperty().getValueSafe());
                         alert.showAndWait();
@@ -544,6 +548,12 @@ public class FXMLParticipantController  {
         
         //sexPrefixSelectionChoiceBox.setItems(FXCollections.observableArrayList("M","F") );
         sexTextField.setTextFormatter(new TextFormatter<>((change) -> {
+            change.setText(change.getText().toUpperCase());
+            return change;
+        }));
+        
+        // The labels are upper case, "f" would not match "F"
+        awardSexOverrideTextField.setTextFormatter(new TextFormatter<>((change) -> {
             change.setText(change.getText().toUpperCase());
             return change;
         }));
@@ -655,6 +665,9 @@ public class FXMLParticipantController  {
         formAddButton.setOnAction(event -> addParticipant());
         formResetButton.setOnAction(event -> resetForm());
         formUpdateButton.setOnAction(event -> updateParticipant() );
+        
+        // The same default as in resetForm(), otherwise the first runner we add is not eligible
+        awardEligibleToggleSwitch.setSelected(true);
 
     }
     
@@ -778,37 +791,8 @@ public class FXMLParticipantController  {
 
     private void moveSelectedToWave(Wave w) {
         List<Participant> selected = new ArrayList<>(participantTableView.getSelectionModel().getSelectedItems());
-        List<Participant> blocked = new ArrayList<>();
         logger.debug("Moving {} participant(s) to {}", selected.size(), w.toString());
-
-        selected.forEach(p -> {
-            // RSU registrations can't be removed, so the move must keep every
-            // RSU registration in a race that is linked to an RSU event
-            if (!rsuDAO.allowsWaveChange(p, List.of(w))) {
-                logger.debug("Not moving {} to {}: it would drop an RSU registration", p.fullNameProperty().getValueSafe(), w.toString());
-                blocked.add(p);
-                return;
-            }
-            p.setWaves(w);
-            if (rsuDAO.isSetup().get()) p.setRegSyncNeeded(Boolean.TRUE);
-            participantDAO.updateParticipant(p);
-            TimingDAO.getInstance().reprocessBib(p.getBib());
-        });
-
-        if (blocked.size() < selected.size()) {
-            ResultsDAO.getInstance().reprocessAllCRs();
-            syncToRSUInBackground();
-        }
-
-        if (!blocked.isEmpty()) {
-            Alert alert = new Alert(AlertType.WARNING);
-            alert.setTitle("Move Not Supported");
-            alert.setHeaderText("Some participants were not moved");
-            alert.setContentText("When RSU Sync is enabled, a participant can only be moved to an event that is linked to a RunSignUp event, "
-                    + "and can not be removed from an event they are registered for in RunSignUp. \nUse the RSU dashboard to make this change for:\n"
-                    + blocked.stream().map(p -> p.fullNameProperty().getValueSafe()).collect(Collectors.joining("\n")));
-            alert.showAndWait();
-        }
+        WaveAssigner.showBlocked(WaveAssigner.moveTo(selected, w));
     }
 
     // One background push to RSU for all of the pending changes
@@ -818,21 +802,41 @@ public class FXMLParticipantController  {
         }
     }
 
-    public void removeParticipant(Participant p) {
-        if (rsuDAO.isSetup().get()) {
-            Alert alert = new Alert(AlertType.ERROR);
-            alert.setTitle("RSU Sync Enabled");
-            alert.setHeaderText("RunSignUp Sync is enabled");
-            alert.setContentText("Use the RSU Dashboard to remove the participant.");
-            alert.showAndWait();
-
-            return;
-        }
-    
-        participantDAO.removeParticipant(p);
+    private static List<TimeOverride> overridesFor(List<Participant> runners) {
+        return runners.stream().map(Participant::getBib).distinct()
+                .flatMap(bib -> TimingDAO.getInstance().getOverridesByBib(bib).stream()).flatMap(List::stream).toList();
     }
     
-    public void removeParticipants(List p) {
+    /** 
+     * The time overrides go by the bib. When a runner gets a different one, 
+     * only the user knows if the overrides are for the runner or for the bib. 
+     * 
+     * @param bibs what the bib was and what it is now
+     */
+    private void offerToMoveOverrides(Map<String,String> bibs) {
+        Map<String,String> moves = new HashMap<>();
+        long count = 0;
+        for (Map.Entry<String,String> e : bibs.entrySet()) {
+            int overrides = TimingDAO.getInstance().getOverridesByBib(e.getKey()).map(List::size).orElse(0);
+            if (overrides == 0 || e.getValue().isEmpty()) continue;
+            moves.put(e.getKey(), e.getValue());
+            count += overrides;
+        }
+        if (moves.isEmpty()) return;
+        
+        ButtonType moveButtonType = new ButtonType("Move", ButtonData.YES);
+        ButtonType leaveButtonType = new ButtonType("Leave", ButtonData.NO);
+        Alert alert = new Alert(AlertType.CONFIRMATION);
+        alert.setTitle("Move Overrides");
+        alert.setHeaderText("There " + (count == 1 ? "is a time override" : "are " + count + " time overrides") + " for bib " 
+                + moves.keySet().stream().sorted(new AlphanumericComparator()).collect(Collectors.joining(" and ")));
+        alert.setContentText(moves.entrySet().stream().map(e -> "Bib " + e.getKey() + " is now bib " + e.getValue() + ".").sorted().collect(Collectors.joining("\n"))
+                + "\n\nMove the overrides along with the runner, or leave them with the old bib?");
+        alert.getButtonTypes().setAll(moveButtonType, leaveButtonType);
+        if (alert.showAndWait().orElse(leaveButtonType) == moveButtonType) TimingDAO.getInstance().moveOverrides(moves);
+    }
+    
+    public void removeParticipants(List<Participant> p) {
         if (rsuDAO.isSetup().get()) {
             Alert alert = new Alert(AlertType.ERROR);
             alert.setTitle("RSU Sync Enabled");
@@ -843,7 +847,18 @@ public class FXMLParticipantController  {
             return;
         }
         
+        List<TimeOverride> overrides = overridesFor(p);
+        if (!overrides.isEmpty()) {
+            Alert alert = new Alert(AlertType.CONFIRMATION);
+            alert.setTitle("Confirm Participant Removal");
+            alert.setHeaderText("This will remove " + p.size() + (p.size() == 1 ? " participant" : " participants") 
+                    + " and " + overrides.size() + " time override" + (overrides.size() == 1 ? "" : "s") + ".");
+            alert.setContentText("This action cannot be undone. Are you sure you want to do this?");
+            if (alert.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
+        }
+        
         participantDAO.removeParticipants(p);
+        TimingDAO.getInstance().deleteOverrides(overrides);
     }
     
     public void editParticipant(Participant p) {
@@ -871,7 +886,7 @@ public class FXMLParticipantController  {
         waveComboBox.getCheckModel().clearChecks();
         
         awardSexOverrideTextField.setText(p.getAwardSexOverride());
-        awardEligibleToggleSwitch.selectedProperty().set(p.getAwardEligible());
+        awardEligibleToggleSwitch.setSelected(!Boolean.FALSE.equals(p.getAwardEligible()));
         
         
         p.wavesObservableList().stream().forEach(w -> {
@@ -1025,6 +1040,9 @@ public class FXMLParticipantController  {
                 if (rsuDAO.isSetup().get() ) {
                     rsuDAO.requestPush();
                 }
+                
+                if (!org_bib.isEmpty() && !org_bib.equals(editedParticipant.getBib())) 
+                    offerToMoveOverrides(Map.of(org_bib, editedParticipant.getBib()));
             
             // reset the fields
             resetForm();   
@@ -1152,7 +1170,7 @@ public class FXMLParticipantController  {
         
         //Add Race/Wave attributes IF there are multiple races/waves to deal with
         
-        if (RaceDAO.getInstance().listRaces().size() > 1) availableAttributes.add(new AttributeMap("RACE","Race"));
+        if (RaceDAO.getInstance().listRaces().size() > 1) availableAttributes.add(new AttributeMap("RACE","Race")); // the name goes into the file
         if (RaceDAO.getInstance().listWaves().size() > RaceDAO.getInstance().listRaces().size()) availableAttributes.add(new AttributeMap("WAVE","Wave"));
         
         // Setup a ListSelectionView
@@ -1181,7 +1199,7 @@ public class FXMLParticipantController  {
         
         // Add the race/wave filter if there is something to filter on
         
-        CheckBox waveFilterCheckBox = new CheckBox("Filter by Race");
+        CheckBox waveFilterCheckBox = new CheckBox("Filter by Event");
         HBox filterHBox = new HBox();
         filterHBox.setPadding(new Insets(0,0,0, 10));
         CheckComboBox<Race> waveFilterComboBox = new CheckComboBox();
@@ -1390,11 +1408,14 @@ public class FXMLParticipantController  {
         Alert alert = new Alert(AlertType.CONFIRMATION);
         alert.setTitle("Confirm Participant Removal");
         alert.setHeaderText("This will remove all Participants from the race.");
-        alert.setContentText("This action cannot be undone. Are you sure you want to do this?");
+        List<TimeOverride> overrides = overridesFor(participantDAO.listParticipants());
+        alert.setContentText((overrides.isEmpty() ? "" : "Their time overrides (" + overrides.size() + ") will be removed as well.\n") 
+                + "This action cannot be undone. Are you sure you want to do this?");
 
         Optional<ButtonType> result = alert.showAndWait();
         if (result.get() == ButtonType.OK){
             participantDAO.clearAll();
+            TimingDAO.getInstance().deleteOverrides(overrides);
             resetForm(); 
         } else {
             // ... user chose CANCEL or closed the dialog
@@ -1509,7 +1530,7 @@ public class FXMLParticipantController  {
         
         HBox raceSelection = new HBox();
         raceSelection.setSpacing(5);
-        Label raceLabel = new Label("Race");
+        Label raceLabel = new Label("Event");
         raceLabel.setPrefWidth(100);
         raceSelection.getChildren().addAll(raceLabel, raceComboBox);
         raceComboBox.getSelectionModel().selectFirst();

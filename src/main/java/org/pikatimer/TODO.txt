@@ -6,9 +6,10 @@ General:
 Race:
 
     DONE: Swap Event vs Race to match RSU
-        -- Refactor code and swap event and race terms?
+        -- Done: UI text. Race = the file, Event = each distance
+        -- Refactor code and swap event and race terms? The classes and tables still have it the other way around
 
-    Copy Race Button
+    DONE: Copy Race Button
         Dialog w/ prompts for new race name, distance
         -- Copy starting waves sans bib assignments
         -- copy splits / segments
@@ -33,13 +34,16 @@ Race:
         Done: Decimal TextFormatter
         Done: LocalTime TextFormatter
 
-    Recalc race results if start/finish timing splits changed
+    DONE: Recalc race results if start/finish timing splits changed
+    Offer to reassign the participants when the bib range of a wave changes
+    Convert the distances when the units of an event change
 
 
 
 Awards:
     Sex -> Name mapping add/delete button does not do anything?
-    Award Eligible participant attribute filter
+    DONE: Award Eligible participant attribute filter
+    DONE: Award sex override
 
 BUGS: 
     Better FTPS exception handling loop
@@ -69,7 +73,7 @@ Logging:
     Enable toggle to set debug level to Normal/Debug/Trace?
 
 Timing: 
-    Single timing location for start/finish support
+    DONE: Single timing location for start/finish support
     Lap Race Support
     Option to assign any time to the race/wave start time via right mouse click menu
     
@@ -106,6 +110,7 @@ Overrides
     -- Right-Click to create an override from a cooked time
 
 Results:
+    DONE: Show the places and official times from the reports
     --Double-Click participant for review screen (show all times, option to change wave or dq participant, etc)
     --Lap race view
 
@@ -121,6 +126,7 @@ Reports:
 
 Options tab:
 Account info profiles (Registration, FTP, etc) w/ option to persist to the local user's preferences
+    -- Until then the passwords are stored in the .pika file as plain text, so sharing the file shares them
 
 
 -------------------------------------

@@ -18,6 +18,7 @@ package org.pikatimer.timing;
 
 import org.pikatimer.util.DurationFormatter;
 import java.time.Duration;
+import java.util.Objects;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -160,6 +161,18 @@ public class TimeOverride {
     public void setSplitId(Integer i) {
         splitId = i;
         splitIdProperty.set(i);
+    }
+    
+    /** 
+     * There can only be one time for a split, so a new one takes the place of 
+     * the old. There can be any number of penalties and bonuses. 
+     */
+    public boolean replaces(TimeOverride other) {
+        return other != this 
+                && getOverrideType() == TimeOverrideType.OVERRIDE 
+                && other.getOverrideType() == TimeOverrideType.OVERRIDE
+                && Objects.equals(getBib(), other.getBib())
+                && Objects.equals(splitId, other.splitId);
     }
     
     @Column(name="relative_to_start")

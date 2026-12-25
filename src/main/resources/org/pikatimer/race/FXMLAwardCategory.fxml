@@ -118,7 +118,7 @@
                </font>
             </Label>
             <PrefixSelectionComboBox fx:id="timingPointComboBox" prefHeight="25.0" prefWidth="120.0" GridPane.columnIndex="1" />
-            <ToggleSwitch fx:id="filterToggleSwitch" contentDisplay="CENTER" prefWidth="120.0" text="Fiter" GridPane.rowIndex="1">
+            <ToggleSwitch fx:id="filterToggleSwitch" contentDisplay="CENTER" prefWidth="120.0" text="Filter" GridPane.rowIndex="1">
                <font>
                   <Font size="16.0" />
                </font>

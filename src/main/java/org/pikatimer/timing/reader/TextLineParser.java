@@ -366,7 +366,7 @@ public final class TextLineParser {
         if (id.isEmpty()) throw new LineParseException("No " + (idIsBib(preferBib) ? "bib" : "chip"));
 
         Duration timestamp = timestamp(values, eventDate);
-        if (timestamp.isNegative()) throw new LineParseException("The read is before the event date");
+        if (timestamp.isNegative()) throw new LineParseException("The read is before the race date");
 
         return new ParsedRead(id, timestamp);
     }

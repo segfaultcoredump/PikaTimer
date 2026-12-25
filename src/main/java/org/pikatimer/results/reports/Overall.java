@@ -282,6 +282,7 @@ public class Overall implements RaceReportType{
             if (!showDQ && dq) return;
             
             if (dq) chars.append(StringUtils.center("***DQ****",14));
+            else if (pr.getSplitOCO()) chars.append(StringUtils.center("***OCO***",14)); 
             else if (inProgress && pr.getChipFinish() == null) {
                 chars.append(StringUtils.center("**Started**",14)); 
                 //hideTime = true;
@@ -348,6 +349,7 @@ public class Overall implements RaceReportType{
                 });
             }
             if (dnf) { 
+                if (pr.getSplitOCO()) chars.append("  Over the cutoff at ").append(pr.getOCOSplitName());
                 chars.append(System.lineSeparator());
                 return;
             }
@@ -361,6 +363,7 @@ public class Overall implements RaceReportType{
             if (! hideTime) chars.append(StringUtils.leftPad(DurationFormatter.durationToString(pr.getChipFinish(), dispFormat, roundMode), dispFormatLength));
             if (showGun && ! hideTime) chars.append(StringUtils.leftPad(DurationFormatter.durationToString(pr.getGunFinish(), dispFormat, roundMode), dispFormatLength));
             if (showPace && ! hideTime) chars.append(StringUtils.leftPad(pace.getPace(race.getRaceDistance().floatValue(), race.getRaceDistanceUnits(), pr.getChipFinish()),pace.getFieldWidth()+1));
+            if (pr.getSplitOCO()) chars.append("  Over the cutoff at ").append(pr.getOCOSplitName());
 
             
             chars.append(System.lineSeparator());

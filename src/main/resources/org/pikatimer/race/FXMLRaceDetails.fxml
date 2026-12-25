@@ -120,13 +120,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
                            </font>
                         </Label>
                         <ComboBox fx:id="finishLocationComboBox" minWidth="-Infinity" prefWidth="150.0" />
-                        <Button fx:id="updateResultsButton" maxHeight="-Infinity" minHeight="-Infinity" mnemonicParsing="false" prefHeight="26.0" text="Recalculate Results">
-                           <HBox.margin>
-                              <Insets left="10.0" />
-                           </HBox.margin>
-                           <font>
-                              <Font size="14.0" />
-                           </font></Button>
                      </children>
                   </HBox>
                </children>
@@ -246,10 +239,6 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
             <HBox alignment="CENTER_RIGHT" fillHeight="false" spacing="5.0">
                <children>
                   <Button fx:id="editSplitButton" mnemonicParsing="false" text="Edit">
-                     <font>
-                        <Font size="14.0" />
-                     </font></Button>
-                  <Button fx:id="splitUpdateResultsButton" mnemonicParsing="false" text="Recalculate Results">
                      <font>
                         <Font size="14.0" />
                      </font></Button>

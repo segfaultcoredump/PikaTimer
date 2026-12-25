@@ -31,7 +31,6 @@ import org.pikatimer.race.AwardCategory;
 import org.pikatimer.race.AwardWinner;
 import org.pikatimer.race.CourseRecord;
 import org.pikatimer.race.Race;
-import org.pikatimer.race.RaceDAO;
 import org.pikatimer.results.ProcessedResult;
 import org.pikatimer.results.RaceReport;
 import org.pikatimer.results.RaceReportType;
@@ -387,7 +386,7 @@ public class OverallJSON implements RaceReportType{
     private void writePlacement(JsonGenerator gen, ProcessedResult pr, boolean splitOCO, boolean dq, boolean dnf, boolean oco) throws IOException {
         if (splitOCO) {
             writePlaces(gen, "OCO", "~~", "~~");
-            gen.writeStringField("oco_split", text(RaceDAO.getInstance().getSplitByID(pr.getOCOSplit()).getSplitName()));
+            gen.writeStringField("oco_split", text(pr.getOCOSplitName()));
             gen.writeStringField("oco_time", formatTime(pr.getOCOTime()));
             gen.writeStringField("oco_cutoff_time", formatTime(pr.getOCOCutoffTime()));
         } else if (dq) {

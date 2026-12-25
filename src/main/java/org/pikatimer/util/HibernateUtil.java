@@ -45,8 +45,13 @@ import org.pikatimer.timing.TimeOverride;
 import org.pikatimer.timing.TimingLocation;
 import org.pikatimer.timing.TimingLocationInput;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import org.hibernate.FlushMode;
 import org.hibernate.Session;
 import org.hibernate.SessionFactory;
@@ -72,6 +77,9 @@ public class HibernateUtil {
     private static ServiceRegistry serviceRegistry;
     
     
+    // How many in a row have to fail before saveBatch stops trying
+    private static final int GIVE_UP_AFTER = 20;
+    
     // synchronized: several DAOs ask for the factory from different threads
     // at startup and we only ever want one factory / connection pool.
     public static synchronized SessionFactory getSessionFactory() {
@@ -87,6 +95,100 @@ public class HibernateUtil {
         }
          
         return sessionFactory;
+    }
+    
+    /**
+     * Do some work in a transaction. If it fails it is rolled back, so that the 
+     * next one on this thread starts clean, and the exception is passed on. 
+     * Joins the current transaction if there is one. 
+     */
+    public static void inTransaction(Consumer<Session> work) {
+        fromTransaction(s -> {
+            work.accept(s);
+            return null;
+        });
+    }
+    
+    /** Same as inTransaction for work that returns something */
+    public static <T> T fromTransaction(Function<Session,T> work) {
+        Session s = getSessionFactory().getCurrentSession();
+        if (s.getTransaction().isActive()) return work.apply(s);
+        
+        s.beginTransaction();
+        try {
+            T result = work.apply(s);
+            s.getTransaction().commit();
+            return result;
+        } catch (RuntimeException | Error e) {
+            rollback(s);
+            throw e;
+        }
+    }
+    
+    /** Work through a lot of entities without piling them all up in the session */
+    public static <T> void forEach(Session s, Collection<T> items, Consumer<T> work) {
+        int count = 0;
+        for (T item: items) {
+            work.accept(item);
+            if (++count % 100 == 0) {
+                //flush a batch of updates and release memory:
+                s.flush();
+                s.clear();
+            }
+        }
+    }
+    
+    /**
+     * Save (or delete) a batch in a single transaction. If one of them is bad 
+     * then they all get rolled back, so try them again one at a time in order
+     * to only lose that one. 
+     * 
+     * @param isNew does it get its ID from this save?
+     * @param reset make it new again. A rollback does not take the ID back. 
+     * @return the ones that could not be saved, so that they can be tried again later
+     */
+    public static <T> List<T> saveBatch(Collection<T> items, BiConsumer<Session,T> save, Predicate<T> isNew, Consumer<T> reset) {
+        if (items.isEmpty()) return List.of();
+        
+        List<T> added = items.stream().filter(isNew).toList();
+        try {
+            inTransaction(s -> forEach(s, items, item -> save.accept(s, item)));
+            return List.of();
+        } catch (Exception e) {
+            logger.error("Unable to save a batch of {}, trying them one at a time", items.size(), e);
+            added.forEach(reset);
+        }
+        
+        List<T> untried = new ArrayList<>();
+        List<T> failed = new ArrayList<>();
+        int inARow = 0;
+        for (T item: items) {
+            if (inARow >= GIVE_UP_AFTER) {
+                // It isn't them. Disk full? 
+                untried.add(item);
+                continue;
+            }
+            boolean wasNew = isNew.test(item);
+            try {
+                inTransaction(s -> save.accept(s, item));
+                inARow = 0;
+            } catch (Exception e) {
+                logger.error("Unable to save {}", item, e);
+                if (wasNew) reset.accept(item);
+                failed.add(item);
+                inARow++;
+            }
+        }
+        untried.addAll(failed);
+        return untried;
+    }
+    
+    private static void rollback(Session s) {
+        try {
+            s.getTransaction().rollback();
+        } catch (Exception e) {
+            logger.debug("Rollback failed", e);
+        }
     }
     
     /**
@@ -111,11 +213,7 @@ public class HibernateUtil {
             s.getTransaction().commit();
         } catch (Exception e) {
             logger.error("Unable to load \"{}\"", hql, e);
-            try {
-                s.getTransaction().rollback();
-            } catch (Exception rollbackEx) {
-                logger.debug("Rollback failed", rollbackEx);
-            }
+            rollback(s);
         }
         return list;
     }

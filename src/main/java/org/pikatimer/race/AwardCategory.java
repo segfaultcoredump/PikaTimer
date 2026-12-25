@@ -22,16 +22,15 @@ import org.pikatimer.participant.ParticipantDAO;
 import org.pikatimer.results.ResultsDAO;
 import org.pikatimer.timing.Segment;
 import org.pikatimer.timing.Split;
-import org.pikatimer.util.DurationFormatter;
 import org.pikatimer.util.DurationParser;
-import static java.lang.Boolean.FALSE;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 import javafx.beans.Observable;
@@ -132,7 +131,8 @@ public class AwardCategory {
         depthProperty.set(source.getDepth());
         mastersAgeProperty.set(source.getMastersAge());
         
-        source.customDepthObservableList.forEach(d -> {
+        // Go through the property methods, they fill the lists from the database
+        source.customDepthProperty().forEach(d -> {
             AwardDepth a = new AwardDepth();
             a.setDepth(d.getDepth());
             a.setStartCount(d.getStartCount());
@@ -142,7 +142,7 @@ public class AwardCategory {
         });
         
         
-        source.filtersObservableList.forEach(d -> {
+        source.filtersProperty().forEach(d -> {
            AwardFilter f = new AwardFilter();
            f.clone(d);
            filtersObservableList.add(f);
@@ -150,7 +150,7 @@ public class AwardCategory {
         filters = filtersObservableList; 
         
         
-        subdivideListProperty.addAll(source.subdivideListProperty);
+        subdivideListProperty.addAll(source.subDivideProperty());
         updateSubdivideList();
         
         customFilteredProperty.set(source.getFiltered());
@@ -182,7 +182,7 @@ public class AwardCategory {
         } else if (source.getTimingPointType().equalsIgnoreCase("SEGMENT")) {
             List<Segment> src = source.raceAward.getRace().getSegments();
             List<Segment> dest = raceAward.getRace().getSegments();
-            for(int i = 1; i < src.size(); i++){
+            for(int i = 0; i < src.size(); i++){
                 if(src.get(i).getID() == source.timingPointIDProperty.get()) {
                     timingPointIDProperty.set(dest.get(i).getID());
                     timingPointTypeProperty.set("SEGMENT");
@@ -533,377 +533,211 @@ public class AwardCategory {
         return skewAttributeProperty; 
     }
     
-        // We send back a Pair consisting for a map of the subCategory to the winners
-        // and a list of results elliglble for downstream awards.
-    public Pair<Map<String,List<AwardWinner>>,List<ProcessedResult>> process(List<ProcessedResult> pr){
-        List<AwardFilter> processFilters;
-        List<String> processSplitBy;
-        IntegerProperty timeID = new SimpleIntegerProperty(0);
-        Race race = raceAward.getRace();
+    // What a contender's award time is measured by, worked out once per run
+    private record AwardTimer(String timingPoint, Integer timeID, boolean chip, Integer skewAttribute, boolean negativeSkew) {
         
+        // null if they don't have a time there
+        Duration baseTime(ProcessedResult r) {
+            return switch (timingPoint) {
+                case "SPLIT" -> r.getSplit(timeID);
+                case "SEGMENT" -> r.getSegmentTime(timeID);
+                default -> chip ? r.getChipFinish() : r.getGunFinish();
+            };
+        }
+        
+        Duration awardTime(ProcessedResult r) {
+            Duration time = baseTime(r);
+            if (skewAttribute == null) return time;
+            
+            String skew = r.getParticipant().getCustomAttribute(skewAttribute).getValueSafe();
+            if (! DurationParser.parsable(skew)) return time;
+            return negativeSkew ? time.minus(DurationParser.parse(skew)) : time.plus(DurationParser.parse(skew));
+        }
+    }
+    
+    // Which awards are they in the running for? 
+    // Usually one, but with the "Open/Female Inclusive" SexHandling option a F is in _both_ Open and Female.
+    private static List<String> subCategories(Participant p, String agCode, List<String> splitBy, Race race) {
+        List<String> categories = List.of("");
+        
+        for (String attrib: splitBy) {
+            List<String> values;
+            if (attrib.startsWith("sex")) {
+                values = race.getSexGroups().listSexGroups(p);
+                // We should never get here because they should have been filtered out already
+                if (values.isEmpty()) values = List.of(""); 
+            } else if (attrib.equals("AG")) values = List.of(agCode);
+            else if (attrib.matches("^\\d+$")) values = List.of(p.getCustomAttribute(Integer.valueOf(attrib)).getValueSafe());
+            else values = List.of(Objects.requireNonNullElse(p.getNamedAttribute(attrib), ""));
+            
+            List<String> next = new ArrayList<>();
+            for (String c: categories) values.forEach(v -> next.add(c + v + " "));
+            categories = next;
+        }
+        return categories.stream().map(String::trim).toList();
+    }
+    
+    // How many are in the running for each of the sub categories?
+    // Used to figure out how deep the awards go
+    private Map<String,Integer> countField(List<AwardFilter> processFilters, List<String> processSplitBy, Race race) {
+        ParticipantDAO participantDAO = ParticipantDAO.getInstance();
+        List<Participant> field;
+        
+        if (AwardDepthType.BYREG.equals(depthTypeProperty.get())) {
+            field = participantDAO.listParticipants().stream()
+                .filter(p -> p.wavesObservableList().stream().anyMatch(w -> w != null && race.equals(w.getRace())))
+                .collect(Collectors.toList());
+        } else {
+            field = ResultsDAO.getInstance().copyResults(race.getID()).stream()
+                .map(r -> participantDAO.getParticipantByBib(r.getBib()))
+                .filter(Objects::nonNull) // bib was changed or the participant was removed
+                .collect(Collectors.toList());
+        }
+        
+        Map<String,Integer> counts = new HashMap<>();
+        field.stream()
+            .filter(RaceAwards::isEligible)
+            .filter(p -> processFilters.stream().allMatch(f -> f.filter(p, race)))
+            .forEach(p -> subCategories(p, race.getAgeGroups().ageToAGString(p.getAge()), processSplitBy, race)
+                .forEach(c -> counts.merge(c, 1, Integer::sum)));
+        return counts;
+    }
+    
+    // We send back a Pair consisting for a map of the subCategory to the winners
+    // and a list of results elliglble for downstream awards.
+    public Pair<Map<String,List<AwardWinner>>,List<ProcessedResult>> process(List<ProcessedResult> pr){
+        
+        // These are always our own copies. The saved filters belong to the user. 
+        List<AwardFilter> processFilters = new ArrayList<>();
+        List<String> processSplitBy = new ArrayList<>();
+        
+        String timingPoint = "FINISH";
+        Integer timeID = 0;
+        Race race = raceAward.getRace();
     
         logger.debug("Processing " + typeProperty.toString() + " " + nameProperty.getValueSafe());
         // What is going on here...
         
         // The "pr" list is the contenders for the award
         // Let's make a copy for downstream contenders
-        List<ProcessedResult> downstreamContenders =new ArrayList(pr);
-        
+        List<ProcessedResult> downstreamContenders = new ArrayList<>(pr);
 
         // if we are not a Custom award type, setup some default
         // filters and splitBy arrays.
         switch (typeProperty.get()) {
-            case OVERALL -> {
-                // no Filter
-                processFilters = new ArrayList();
-                processFilters.add(new AwardFilter().sexGroup());
-                processSplitBy = Arrays.asList("sex");
-                timingPointTypeProperty.setValue("FINISH");
-            }
+            case OVERALL -> processSplitBy.add("sex");
             case MASTERS -> {
-                processFilters= new ArrayList();
-                processFilters.add(new AwardFilter().sexGroup());
                 processFilters.add(new AwardFilter("age",">=",mastersAgeProperty.getValue().toString()));
-                processSplitBy = Arrays.asList("sex");
-                timingPointTypeProperty.setValue("FINISH");
+                processSplitBy.add("sex");
             }
-            case AGEGROUP -> {
-                processFilters= new ArrayList();
-                processFilters.add(new AwardFilter().sexGroup());
-                processSplitBy = Arrays.asList("sex","AG");
-                timingPointTypeProperty.setValue("FINISH");
-            }
+            case AGEGROUP -> processSplitBy.addAll(List.of("sex","AG"));
             default -> {
                 logger.debug("Custom Award: " + typeProperty.getName());
-                if (filters == null || customFilteredProperty.equals(FALSE)) processFilters = new ArrayList();
-                else processFilters = filters;
-                if (splitBy == null || customSubdivideProperty.equals(FALSE)) processSplitBy = new ArrayList();
-                else {processSplitBy = new ArrayList(); processSplitBy.addAll(splitBy);}
-                if (processSplitBy.contains("sex")) processFilters.add(new AwardFilter().sexGroup());
-                if (timingPointTypeProperty.getValueSafe().equals("SPLIT")) {
-                    race.getSplits().forEach(s -> {
-                        if (s.getID().equals(timingPointIDProperty.get())) timeID.setValue(s.getPosition());
-                    });
-                } else if (timingPointTypeProperty.getValueSafe().equals("SEGMENT")) {
-                    timeID.setValue(timingPointIDProperty.get());
+                if (filters != null && customFilteredProperty.get()) processFilters.addAll(filters);
+                if (splitBy != null && customSubdivideProperty.get()) processSplitBy.addAll(splitBy);
+                
+                timingPoint = timingPointTypeProperty.getValueSafe();
+                if (timingPoint.equals("SPLIT")) {
+                    // If the split is gone then nobody has a time for it
+                    timeID = race.getSplits().stream()
+                        .filter(s -> s.getID().equals(timingPointIDProperty.getValue()))
+                        .map(Split::getPosition).findFirst().orElse(-1);
+                } else if (timingPoint.equals("SEGMENT")) {
+                    timeID = timingPointIDProperty.getValue();
                 }
             }
         }
+        // The attribute is "sex-gender" if it is picked for a custom award
+        if (processSplitBy.stream().anyMatch(a -> a.startsWith("sex"))) processFilters.add(AwardFilter.sexGroup());
+        
+        AwardTimer timer = new AwardTimer(timingPoint, timeID, chipProperty.get(), 
+            skewedProperty.get() ? skewAttributeProperty.getValue() : null, "-".equals(skewOpProperty.get()));
             
         // Step 1: filter
         // We assume that the list we have already filtered
         // all DNF's, DQ's, and folks with no finish times. 
         // Then filter by whatever the overall filter is (if any);
-        // The result our own copy to screw with
-        
-        Duration cutoffTime = Duration.ofNanos(race.getRaceCutoff());
-        String dispFormat = race.getStringAttribute("TimeDisplayFormat");
-        String roundMode = race.getStringAttribute("TimeRoundingMode");
-        String cutoffTimeString = DurationFormatter.durationToString(cutoffTime, dispFormat, roundMode);
-
-        List<ProcessedResult> contendersList = new ArrayList(
-            pr.stream().filter(p -> {
-                    for(int i=0; i< processFilters.size(); i++){
-                        if (processFilters.get(i).filter(p,race) == false) return false;
-                    }
-                    if (timingPointTypeProperty.getValueSafe().equals("SPLIT")) {
-                        if (p.getSplit(timeID.get())== null) return false;
-                    } else if (timingPointTypeProperty.getValueSafe().equals("SEGMENT")) {
-                        if (p.getSegmentTime(timeID.get())== null) return false;
-                    } 
-                    return true;
-                })
-            .sorted((p1, p2) -> p1.getChipFinish().compareTo(p2.getChipFinish()))
-            .collect(Collectors.toList())
-        );
-        
         // Step 2: sort by award time
-        contendersList.sort((p1,p2) -> {
-            Duration p1Time = Duration.ZERO;
-            Duration p2Time = Duration.ZERO;
-            if(skewedProperty.get()) {
-                if(DurationParser.parsable(p1.getParticipant().getCustomAttribute(skewAttributeProperty.get()).getValueSafe()))
-                    p1Time = DurationParser.parse(p1.getParticipant().getCustomAttribute(skewAttributeProperty.get()).getValueSafe());
-                if(DurationParser.parsable(p2.getParticipant().getCustomAttribute(skewAttributeProperty.get()).getValueSafe()))
-                    p2Time = DurationParser.parse(p2.getParticipant().getCustomAttribute(skewAttributeProperty.get()).getValueSafe());
-                if (skewOpProperty.get().equals("-")) {
-                    p1Time = p1Time.negated();
-                    p2Time = p2Time.negated();
-                }
-            }
-            if (timingPointTypeProperty.getValueSafe().equals("SPLIT")) {
-                p1Time = p1Time.plus(p1.getSplit(timeID.get()));
-                p2Time = p2Time.plus(p2.getSplit(timeID.get()));
-            } else if (timingPointTypeProperty.getValueSafe().equals("SEGMENT")) {
-                p1Time = p1Time.plus(p1.getSegmentTime(timeID.get()));
-                p2Time = p2Time.plus(p2.getSegmentTime(timeID.get()));
-            } else {
-                if (chipProperty.get()) {
-                    p1Time = p1Time.plus(p1.getChipFinish());
-                    p2Time = p2Time.plus(p2.getChipFinish());
-                } else {
-                    p1Time = p1Time.plus(p1.getGunFinish());
-                    p2Time = p2Time.plus(p2.getGunFinish());
-                }
-            }
-            
-            return p1Time.compareTo(p2Time);
-        });
+        // The result our own copy to screw with
+        List<ProcessedResult> contendersList = pr.stream()
+            .filter(p -> processFilters.stream().allMatch(f -> f.filter(p,race)))
+            .filter(p -> timer.baseTime(p) != null)
+            .sorted(Comparator.comparing(timer::awardTime).thenComparing(ProcessedResult::getChipFinish))
+            .collect(Collectors.toList());
         
         // Step 3: Split
-        
-        // Notes: This gets fun with the "Open/Female Inclusive" SexHandling option since F can be in _both_ Open and Female. 
-        Map<String,List<ProcessedResult>> contendersMap = new HashMap();
+        Map<String,List<ProcessedResult>> contendersMap = new HashMap<>();
         contendersList.forEach(r -> {
-            List<StringBuilder> categories = new ArrayList();
-            categories.add(new StringBuilder()); // default empty string
-            
-            // What is their split category string?
-            for(int i=0; i<processSplitBy.size();i++){
-                String attrib = processSplitBy.get(i);
-                if (attrib.startsWith("sex")) {
-                    List<String> sg = race.getSexGroups().listSexGroups(r.getParticipant());
-                    // we are going to cheat since we know that this is either a 1 or a 2
-                    // and that this is the only case where we can add another category 
-                    switch (sg.size()) {
-                        case 1:
-                            categories.forEach(sb -> sb.append(sg.get(0) + " "));
-                            break;
-                        case 2:
-                            categories.add(new StringBuilder(categories.get(0).toString())); // copy the string
-                            for(int c = 0; c < sg.size(); c++){
-                                categories.get(c).append(sg.get(c) + " ");
-                            }
-                            break;
-                        default:
-                            // We should never get here because they should have been filtered out in step 1
-                            break;
-                    }
-                } else if (attrib.equals("AG")) {
-                    categories.forEach(sb -> sb.append(r.getAGCode() + " ")); //r.getAGCode() + " ";
-                } else if (attrib.matches("^\\d+$")) { // custom attribute
-                    try {categories.forEach(sb -> sb.append(r.getParticipant().getCustomAttribute(Integer.parseInt(attrib)).getValueSafe() + " "));} catch (Exception e){}
-                } else {
-                    categories.forEach(sb -> sb.append(r.getParticipant().getNamedAttribute(attrib) + " "));
-                }
-            }
-            
-            categories.forEach(sb -> {
-                String splitCat = sb.toString().trim();
-                if (!contendersMap.containsKey(splitCat)) contendersMap.put(splitCat,new ArrayList());
-                contendersMap.get(splitCat).add(r);
-            });
+            subCategories(r.getParticipant(), r.getAGCode(), processSplitBy, race)
+                .forEach(c -> contendersMap.computeIfAbsent(c, k -> new ArrayList<>()).add(r));
         });
         
         // Step 4: calculate award depths
-        Map<String,Integer> depthMap = new HashMap();
+        Map<String,Integer> depthMap = new HashMap<>();
         if (AwardDepthType.FIXED.equals(depthTypeProperty.get()))
             contendersMap.keySet().forEach(k -> {depthMap.put(k, depthProperty.getValue());});
         else { // Oh god, 
-            
             // first, figure oout how many folks are in play
-            List<Participant> part;
-            if (AwardDepthType.BYREG.equals(depthTypeProperty.get())) {
-                part = ParticipantDAO.getInstance().listParticipants().stream().filter( 
-                    p -> { 
-                        // Are they in _this_ race?
-                        p.wavesObservableList().forEach(w -> { race.equals(w.getRace()); }); 
-                        Boolean inRace = false; 
-                        for (int w = 0; w < p.wavesObservableList().size(); w++) {
-                            if (race.equals(p.wavesObservableList().get(w).getRace())) inRace = true;
-                        }
-                        if (inRace == false) return false;
-                        // Are they filtered out?
-                        for(int i=0; i< processFilters.size(); i++){
-                            if (processFilters.get(i).filter(ParticipantDAO.getInstance().getParticipantByBib(p.getBib()),race) == false) return false;
-                        }
-                        return true;
-                    }).collect(Collectors.toList());
-            } else part = ResultsDAO.getInstance().copyResults(race.getID()).stream()
-                .filter(p -> {
-                    for(int i=0; i< processFilters.size(); i++){
-                        if (processFilters.get(i).filter(ParticipantDAO.getInstance().getParticipantByBib(p.getBib()),race) == false) return false;
-                    }
-                    return true;
-                })
-                .map(p -> ParticipantDAO.getInstance().getParticipantByBib(p.getBib()))
-                .collect(Collectors.toList());
-            
-            // now sort them into subdivisions.... 
-            Map<String,Integer> subMap = new HashMap();
-            part.forEach(r -> {
-                
-                
-                
-                
-                
-                List<StringBuilder> categories = new ArrayList();
-                categories.add(new StringBuilder()); // default empty string
-
-                // What is their split category string?
-                for(int i=0; i<processSplitBy.size();i++){
-                    String attrib = processSplitBy.get(i);
-                    if (attrib.startsWith("sex")) {
-                        List<String> sg = race.getSexGroups().listSexGroups(r);
-                        // we are going to cheat since we know that this is either a 1 or a 2
-                        // and that this is the only case where we can add another category 
-                        switch (sg.size()) {
-                            case 1:
-                                categories.forEach(sb -> sb.append(sg.get(0) + " "));
-                                break;
-                            case 2:
-                                categories.add(new StringBuilder(categories.get(0).toString())); // copy the string
-                                for(int c = 0; c < sg.size(); c++){
-                                    categories.get(c).append(sg.get(c) + " ");
-                                }
-                                break;
-                            default:
-                                // We should never get here because they should have been filtered out in step 1
-                                break;
-                        }
-                    } else if (attrib.equals("AG")) {
-                        categories.forEach(sb -> sb.append(race.getAgeGroups().ageToAGString(r.getAge()) + " ")); //r.getAGCode() + " ";
-                    } else if (attrib.matches("^\\d+$")) { // custom attribute
-                        try {categories.forEach(sb -> sb.append(r.getCustomAttribute(Integer.parseInt(attrib)).getValueSafe() + " "));} catch (Exception e){}
-                    } else {
-                        categories.forEach(sb -> sb.append(r.getNamedAttribute(attrib) + " "));
-                    }
-                }
-
-                categories.forEach(sb -> {
-                    String splitCat = sb.toString().trim();
-                    if (!subMap.containsKey(splitCat)) subMap.put(splitCat,1);
-                    else subMap.put(splitCat, subMap.get(splitCat) + 1);
-                });
-//                
-//                String splitCat = "";
-//                // What is their split category string?
-//                for(int i=0; i<processSplitBy.size();i++){
-//                    String attrib = processSplitBy.get(i);
-//                    if (attrib.startsWith("sex")) {
-//                        if (r.getSex().startsWith("M")) splitCat += "Male ";
-//                        else splitCat += "Female ";
-//                    } else if (attrib.equals("AG")) {
-//                        splitCat += race.getAgeGroups().ageToAGString(r.getAge()) + " ";
-//                    } else if (attrib.matches("^\\d+$")) { // custom attribute
-//                        try {splitCat += r.getCustomAttribute(Integer.parseInt(attrib)).getValueSafe() + " ";} catch (Exception e){}
-//                    } else {
-//                        splitCat += r.getNamedAttribute(attrib) + " ";
-//                    }
-//                }
-//                splitCat = splitCat.trim();
-//                if (!subMap.containsKey(splitCat)) subMap.put(splitCat,1);
-//                else subMap.put(splitCat, subMap.get(splitCat) + 1);
-            });
+            Map<String,Integer> subMap = countField(processFilters, processSplitBy, race);
             
             // now create the depthMap based on the registration numbers
-
             contendersMap.keySet().forEach(k -> {
-                Integer count = 0;
-                if (!subMap.containsKey(k)) {
-                    logger.debug("Odd, we have a contender with a sub-type of k but no registered or starting participants");
-                } else {
-                    count = subMap.get(k);
-                }
-                subMap.get(k);
-                Integer depth =0;
-                for(AwardDepth d: customDepthList){
-                    if(count >= d.getStartCount()) depth = d.getDepth();
+                Integer count = subMap.getOrDefault(k, 0);
+                if (count == 0) logger.debug("Odd, we have a contender with a sub-type of " + k + " but no registered or starting participants");
+                
+                Integer depth = 0;
+                Integer start = -1;
+                if (customDepthList != null) for(AwardDepth d: customDepthList){
+                    if (count >= d.getStartCount() && d.getStartCount() > start) {
+                        depth = d.getDepth();
+                        start = d.getStartCount();
+                    }
                 }
                 logger.debug("AwardDepth: for " + k + " we have " + count + " and will go " + depth);
-
                 depthMap.put(k, depth);
             });
         }
         
         // Step 5: divy up awards by subcategory
-        Map<String,List<AwardWinner>> winners = new HashMap();
-        Boolean ties = race.getBooleanAttribute("permitTies");
+        Map<String,List<AwardWinner>> winners = new HashMap<>();
+        boolean ties = race.permitTies();
         
-        contendersMap.keySet().forEach(cat -> {
-            winners.put(cat, new ArrayList());
-            if (! contendersMap.containsKey(cat) || contendersMap.get(cat).isEmpty()) return;
-            String lastTime="";
-            String currentTime="";
-            Integer currentPlace = 1;
-            AwardWinner prevAW = null;
-            for(int i=0; i<depthMap.get(cat) && i <contendersMap.get(cat).size(); i++) {
-                if (i==0) {
-                    lastTime="";
-                    currentPlace = 0;
-                }
-                AwardWinner a = new AwardWinner();
-                
-                a.awardTime = Duration.ZERO;
-                if(skewedProperty.get()) {
-                    if(DurationParser.parsable(contendersMap.get(cat).get(i).getParticipant().getCustomAttribute(skewAttributeProperty.get()).get()))
-                        a.awardTime = DurationParser.parse(contendersMap.get(cat).get(i).getParticipant().getCustomAttribute(skewAttributeProperty.get()).get());
-                    if (skewOpProperty.get().equals("-")) {
-                        a.awardTime = a.awardTime.negated();
-                    }
-                }
-                
-                if (timingPointTypeProperty.getValueSafe().equals("SPLIT")) {
-                    a.awardTime = a.awardTime.plus(contendersMap.get(cat).get(i).getSplit(timeID.get()));
-                } else if (timingPointTypeProperty.getValueSafe().equals("SEGMENT")) {
-                    a.awardTime = a.awardTime.plus(contendersMap.get(cat).get(i).getSegmentTime(timeID.get()));
-                } else if (chipProperty.get()) a.awardTime = a.awardTime.plus(contendersMap.get(cat).get(i).getChipFinish());
-                else a.awardTime = a.awardTime.plus(contendersMap.get(cat).get(i).getGunFinish());
-                
-                
-                currentTime = DurationFormatter.durationToString(a.awardTime, dispFormat, roundMode);
+        contendersMap.forEach((cat, contenders) -> {
+            List<AwardWinner> catWinners = new ArrayList<>();
+            winners.put(cat, catWinners);
             
-                logger.trace("Award::printWinners: Comparing previous " + lastTime + " to " + currentTime);
-                if (ties && !lastTime.equals(currentTime)) currentPlace = i+1;
-                else if (lastTime.equals(currentTime)) { prevAW.tie = true; a.tie = true;}
-                else if (!ties) currentPlace++;
+            String lastTime = null;
+            AwardWinner prevAW = null;
+            
+            for (int i = 0; i < contenders.size(); i++) {
+                ProcessedResult r = contenders.get(i);
+                Duration awardTime = timer.awardTime(r);
+                String currentTime = race.formatTime(awardTime);
+                boolean tie = ties && currentTime.equals(lastTime);
                 
-                a.participant = contendersMap.get(cat).get(i).getParticipant();
-                a.awardPlace = currentPlace;
+                // Everybody who ties for the last award gets one 
+                if (i >= depthMap.get(cat) && !(tie && prevAW != null)) break;
+                
+                AwardWinner a = new AwardWinner();
+                a.awardTime = awardTime;
+                a.participant = r.getParticipant();
+                a.awardPlace = tie ? prevAW.awardPlace : i + 1;
                 a.awardTitle = cat;
-                a.processedResult = contendersMap.get(cat).get(i);
-                winners.get(cat).add(a);
-                lastTime = currentTime;
+                a.processedResult = r;
+                a.tie = tie;
+                if (tie) prevAW.tie = true;
+                catWinners.add(a);
                 
+                lastTime = currentTime;
                 prevAW = a;
                 
                 // If we are pulling then remove them from downstream awards
-                if(pullProperty.get()) downstreamContenders.remove(contendersMap.get(cat).get(i));
-                
-                if (ties && i == depthMap.get(cat)-1 && i+1 <contendersMap.get(cat).size()) { // last one....
-                    String nextTime ="";
-                    if (chipProperty.get()) nextTime = DurationFormatter.durationToString(contendersMap.get(cat).get(i+1).getChipFinish(), dispFormat, roundMode);
-                    else nextTime = DurationFormatter.durationToString(contendersMap.get(cat).get(i+1).getGunFinish(), dispFormat, roundMode);
-                    if (currentTime.equals(nextTime)){
-                        if (timingPointTypeProperty.getValueSafe().equals("SPLIT")) {
-                            a.awardTime = contendersMap.get(cat).get(i+1).getSplit(timeID.get());
-                        } else if (timingPointTypeProperty.getValueSafe().equals("SEGMENT")) {
-                            a.awardTime = contendersMap.get(cat).get(i+1).getSegmentTime(timeID.get());
-                        } else if (chipProperty.get()) a.awardTime = contendersMap.get(cat).get(i+1).getChipFinish();
-                        else a.awardTime = contendersMap.get(cat).get(i+1).getGunFinish();
-                        
-                        prevAW.tie = true;
-                        a = new AwardWinner();
-                        a.tie = true;
-                        a.participant = contendersMap.get(cat).get(i+1).getParticipant();
-                        a.awardPlace = currentPlace;
-                        a.awardTitle = cat;
-                        a.processedResult = contendersMap.get(cat).get(i+1);
-                        winners.get(cat).add(a);
-                        if(pullProperty.get()) downstreamContenders.remove(contendersMap.get(cat).get(i+1));
-                    }
-                }
+                if(pullProperty.get()) downstreamContenders.remove(r);
             }
         });
-                
         return new Pair(winners,downstreamContenders);
-        
     }
-    
-    
-    
-    
-    
+
     public static Callback<AwardCategory, Observable[]> extractor() {
         return (AwardCategory ac) -> new Observable[]{ac.priorityProperty};
     }

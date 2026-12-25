@@ -127,6 +127,7 @@ public class CourseRecord implements Comparable<CourseRecord>{
         // checks to see if we are elliglble for this record. 
         logger.trace("CourseRecord::checkRecordEligible: Checking Bib " + r.getBib());
         Participant p = ParticipantDAO.getInstance().getParticipantByBib(r.getBib());
+        if (p == null) return false; // nobody has that bib anymore
         if (p.getSex() == null ? sexProperty.getValueSafe() != null : !p.getSex().equals(sexProperty.getValueSafe())) return false;
         if (!categoryProperty.getValue().equals("OVERALL")) {
             if (!categoryProperty.getValue().equals(race.getAgeGroups().ageToAGString(p.getAge()))) return false;

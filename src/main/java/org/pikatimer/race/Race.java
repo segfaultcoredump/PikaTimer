@@ -183,11 +183,10 @@ public class Race {
     }
     public void setRaceDistanceUnits(Unit d) {
         if ( raceUnits != d) {
-            // update existing splits
+            // update existing splits. Saving them is up to the caller, we also get here when it is loaded
             raceUnits=d;
             raceSplits.stream().forEach(e -> {
                 e.setSplitDistanceUnits(raceUnits);
-                RaceDAO.getInstance().updateSplit(e);
             });
 
             if (raceUnits != null) raceUnitsProperty.setValue(d.toString());
@@ -544,6 +543,35 @@ public class Race {
     }
     public void setStringAttribute(String key, String v) {
         attributes.put(key, v);
+    }
+    
+    
+    /** Do runners with the same displayed time share a place? They do unless it is turned off. */
+    public boolean permitTies() {
+        return !Boolean.FALSE.equals(getBooleanAttribute("permitTies"));
+    }
+    
+    /** 
+     * Do the runners cross the start location again, at a split or at the finish? 
+     * If so then the max start time tells a start from a later read. 
+     */
+    public boolean startLocationIsUsedAgain() {
+        List<Split> all = splitsProperty();
+        if (all.isEmpty() || all.getFirst().getTimingLocation() == null) return false;
+        return all.stream().skip(1).anyMatch(s -> all.getFirst().getTimingLocation().equals(s.getTimingLocation()));
+    }
+    
+    /** The time as it is shown in the reports */
+    public String formatTime(Duration time) {
+        String format = getStringAttribute("TimeDisplayFormat");
+        String rounding = getStringAttribute("TimeRoundingMode");
+        // Neither is set until the event was shown on the Results tab
+        return DurationFormatter.durationToString(time, format == null ? "[HH:]MM:ss" : format, rounding == null ? "Down" : rounding);
+    }
+    
+    /** Are the places based on gun time instead of chip time? */
+    public boolean rankByGun() {
+        return "GUN".equals(getStringAttribute("rankBy"));
     }
     
     

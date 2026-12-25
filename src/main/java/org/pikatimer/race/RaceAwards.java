@@ -17,7 +17,7 @@
 package org.pikatimer.race;
 
 import org.pikatimer.results.ProcessedResult;
-import org.pikatimer.util.DurationFormatter;
+import org.pikatimer.participant.Participant;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -131,23 +131,27 @@ public class RaceAwards {
     }
             
     
+    /** They still get their overall, sex and age group places if not. */
+    static boolean isEligible(Participant p) {
+        return p != null && ! Boolean.FALSE.equals(p.getAwardEligible());
+    }
+    
     // Loop through the categories and produce a map of the categories -> winners
     public Map<AwardCategory,Map<String,List<AwardWinner>>> getAwardWinners(List<ProcessedResult> pr){
         Map<AwardCategory,Map<String,List<AwardWinner>>> awardWinners = new HashMap();
         Duration cutoffTime = Duration.ofNanos(race.getRaceCutoff());
-        String dispFormat = race.getStringAttribute("TimeDisplayFormat");
-        String roundMode = race.getStringAttribute("TimeRoundingMode");
-        String cutoffTimeString = DurationFormatter.durationToString(cutoffTime, dispFormat, roundMode);
-
+        String cutoffTimeString = race.formatTime(cutoffTime);
+        
         // filter out inelligible participants
         List<ProcessedResult> contendersList = new ArrayList(
             pr.stream().filter(p -> p.getChipFinish() != null)
+                .filter(p -> isEligible(p.getParticipant()))
                 .filter(p -> p.getParticipant().getDNF() != true)
                 .filter(p -> p.getParticipant().getDQ() != true)
                 .filter(p -> {
                     if (cutoffTime.isZero()) return true;
                     return cutoffTime.compareTo(p.getChipFinish()) >= 0 ||
-                            cutoffTimeString.equals(DurationFormatter.durationToString(p.getChipFinish(), dispFormat, roundMode));
+                            cutoffTimeString.equals(race.formatTime(p.getChipFinish()));
                 })
                 .sorted((p1, p2) -> p1.getChipFinish().compareTo(p2.getChipFinish()))
                 .collect(Collectors.toList())
@@ -200,7 +204,7 @@ public class RaceAwards {
             if (attributes.containsKey("OverallChip") ) o.setChip(Boolean.parseBoolean(attributes.get("OverallChip")));
             if (attributes.containsKey("OverallPull") ) o.setPull(Boolean.parseBoolean(attributes.get("OverallPull")));
 
-            if (attributes.containsKey("MastersMaleDepth") ) o.setDepth(Integer.parseInt(attributes.get("MastersMaleDepth")));
+            if (attributes.containsKey("MastersMaleDepth") ) m.setDepth(Integer.parseInt(attributes.get("MastersMaleDepth")));
             if (attributes.containsKey("MastersChip") ) m.setChip(Boolean.parseBoolean(attributes.get("MastersChip")));
             if (attributes.containsKey("MastersPull") ) m.setPull(Boolean.parseBoolean(attributes.get("MastersPull")));
 

@@ -19,11 +19,9 @@ package org.pikatimer.event;
 import org.pikatimer.Pikatimer;
 import org.pikatimer.util.HibernateUtil;
 import java.time.LocalDate;
-import java.util.ArrayList;
 import java.util.List;
 import javafx.application.Platform;
 import org.hibernate.query.Query;
-import org.hibernate.Session;
 import org.hibernate.type.StandardBasicTypes;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,6 +35,9 @@ import org.slf4j.LoggerFactory;
 public class EventDAO {    
     private static final Logger logger = LoggerFactory.getLogger(EventDAO.class);
     private final Event event = Event.getInstance();
+    // There is only one set of these. If everybody had their own copy then the 
+    // last one to save would undo what the others did. 
+    private static EventOptions eventOptions;
     /**
      * SingletonHolder is loaded on the first execution of
      * Singleton.getInstance() or the first access to SingletonHolder.INSTANCE,
@@ -54,53 +55,40 @@ public class EventDAO {
 
 
     public void updateEvent() {
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        // sql to set the name and date
-        Query query = s.createNativeQuery("UPDATE EVENT set EVENT_NAME = :name, EVENT_DATE = :date WHERE ID = :id");
-        query.setParameter("id", 1);
-        query.setParameter("name", event.getEventName());
-        //query.setParameter("date", event.getEventDate());
-        query.setParameter("date", event.getLocalEventDate().toString());
-        query.executeUpdate();
-        s.getTransaction().commit();
-
-        // Thread.dumpStack(); // who called this?
+        HibernateUtil.inTransaction(s -> {
+            // sql to set the name and date
+            Query query = s.createNativeQuery("UPDATE EVENT set EVENT_NAME = :name, EVENT_DATE = :date WHERE ID = :id");
+            query.setParameter("id", 1);
+            query.setParameter("name", event.getEventName());
+            query.setParameter("date", event.getLocalEventDate().toString());
+            query.executeUpdate();
+        });
     }
 
     public void createEvent() {
         logger.info("Creating a new event");
-        
-        event.setEventName("New Event");
+        event.setEventName("New Race");
         event.setEventDate(LocalDate.now());
 
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        // sql to set the name and date
-        Query query = s.createNativeQuery("INSERT into EVENT (ID, EVENT_NAME, EVENT_DATE) values (:id, :name, :date)");
-        query.setParameter("id", 1);
-        query.setParameter("name", event.getEventName());
-        //query.setParameter("date", event.getEventDate());
-        query.setParameter("date", event.getLocalEventDate().toString());
-        query.executeUpdate();
-        s.getTransaction().commit();
-
-        Platform.runLater(() -> {Pikatimer.getPrimaryStage().setTitle("PikaTimer: New Event");});
-        // Thread.dumpStack(); // who called this?
+        HibernateUtil.inTransaction(s -> {
+            // sql to set the name and date
+            Query query = s.createNativeQuery("INSERT into EVENT (ID, EVENT_NAME, EVENT_DATE) values (:id, :name, :date)");
+            query.setParameter("id", 1);
+            query.setParameter("name", event.getEventName());
+            query.setParameter("date", event.getLocalEventDate().toString());
+            query.executeUpdate();
+        });
+        Platform.runLater(() -> {Pikatimer.getPrimaryStage().setTitle("PikaTimer: New Race");});
     }
 
     public void getEvent() {
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-
-        s.beginTransaction();
-        Query query = s.createNativeQuery("SELECT * FROM EVENT")
-                .addScalar("ID", StandardBasicTypes.LONG)
-                .addScalar("EVENT_NAME", StandardBasicTypes.STRING)
-                .addScalar("EVENT_DATE", StandardBasicTypes.STRING);
-        //.addScalar("EVENT_DATE", DateType.INSTANCE);
-
-        List<Object[]> results = query.list();
-        s.getTransaction().commit();
+        List<Object[]> results = HibernateUtil.fromTransaction(s -> {
+            Query query = s.createNativeQuery("SELECT * FROM EVENT")
+                    .addScalar("ID", StandardBasicTypes.LONG)
+                    .addScalar("EVENT_NAME", StandardBasicTypes.STRING)
+                    .addScalar("EVENT_DATE", StandardBasicTypes.STRING);
+            return query.list();
+        });
 
         if (results.isEmpty()) {
             // nothing in the db, lets create an entry
@@ -115,42 +103,29 @@ public class EventDAO {
             }
             Platform.runLater(() -> {Pikatimer.getPrimaryStage().setTitle("PikaTimer: " + event.getEventName());});
         }
-
     }
 
     public EventOptions getEventOptions() {
-        EventOptions eo;
-        // Run a select
-        List<EventOptions> list = new ArrayList<>();
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        //logger.debug("RacedAO.refreshRaceList() Starting the query");
+        synchronized (EventDAO.class) {
+            if (eventOptions != null) return eventOptions;
+            
+            List<EventOptions> list = HibernateUtil.fromTransaction(s -> s.createQuery("from EventOptions", EventOptions.class).list());
 
-        try {
-            list = s.createQuery("from EventOptions").list();
-        } catch (Exception e) {
-            logger.debug(e.getMessage());
+            // if we don't have any, create one and save it
+            if (list.isEmpty()) {
+                EventOptions eo = new EventOptions();
+                eo.setEventID(1);
+                saveEventOptions(eo);
+                eventOptions = eo;
+            } else {
+                eventOptions = list.get(0);
+            }
+            return eventOptions;
         }
-        s.getTransaction().commit();
-
-        // if we don't have any, create one and save it
-        if (list.isEmpty()) {
-            eo = new EventOptions();
-            eo.setEventID(1);
-            saveEventOptions(eo);
-        } else {
-            eo = list.get(0);
-        }
-
-        // return what we have
-        return eo;
     }
 
     public void saveEventOptions(EventOptions e) {
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(e);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(e));
     }
 
 }

@@ -21,6 +21,7 @@ import org.pikatimer.results.ResultsDAO;
 import org.pikatimer.timing.Segment;
 import org.pikatimer.timing.Split;
 import org.pikatimer.timing.TimingLocation;
+import org.pikatimer.timing.TimeOverride;
 import org.pikatimer.timing.TimingDAO;
 import org.pikatimer.util.AlphanumericComparator;
 import org.pikatimer.util.DurationFormatter;
@@ -35,7 +36,10 @@ import java.time.Duration;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
@@ -68,6 +72,7 @@ import javafx.scene.control.Label;
 import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
 import javafx.scene.control.TableColumn.CellEditEvent;
 import javafx.scene.control.TableRow;
 //import javafx.scene.control.cell.ComboBoxTableCell;
@@ -122,7 +127,6 @@ public class FXMLRaceDetailsController {
     @FXML private Button deleteSplitButton;
     @FXML private Button addSplitButton;
     @FXML private Button editSplitButton;
-    @FXML private Button splitUpdateResultsButton;
         
     @FXML private VBox segmentsVBox;
     @FXML private TableView<Segment> raceSegmentsTableView;
@@ -145,7 +149,6 @@ public class FXMLRaceDetailsController {
     @FXML private TextField startBibTextField;
     @FXML private TextField endBibTextField;
     
-    @FXML private Button updateResultsButton;
 
 
     @FXML private VBox startFinishLocationVBox;
@@ -202,6 +205,7 @@ public class FXMLRaceDetailsController {
                 selectedRace.setRaceDistanceUnits(n);
                 updateRaceCutoffPace();
                 raceDAO.updateRace(selectedRace);
+                raceDAO.updateSplitOrder(selectedRace); // saves all of the splits
             }
         });
         
@@ -313,31 +317,32 @@ public class FXMLRaceDetailsController {
         startLocationComboBox.setItems(TimingDAO.getInstance().listTimingLocations());
         startLocationComboBox.getSelectionModel().selectedItemProperty().addListener((ObservableValue<? extends TimingLocation> observableValue, TimingLocation o, TimingLocation n) -> {
             logger.debug("startLocationChoiceBox event");
+            if (selectedRace == null || n == null) return;
             Split s = selectedRace.getSplits().get(0);
-            if (s.getTimingLocation().equals(n)) return;
+            if (n.equals(s.getTimingLocation())) return;
             s.setTimingLocation(n);
             raceDAO.updateSplit(s);
             
-            if (s.getTimingLocation().equals(selectedRace.getSplits().getLast().getTimingLocation())) {
-                maxStartHBox.setVisible(true);
-                updateRaceMaxStartTime();
-            } else maxStartHBox.setVisible(false);
+            recalculateResults();
         });
         
         finishLocationComboBox.setItems(TimingDAO.getInstance().listTimingLocations());
         finishLocationComboBox.getSelectionModel().selectedItemProperty().addListener((ObservableValue<? extends TimingLocation> observableValue, TimingLocation o, TimingLocation n) -> {
             logger.debug("startLocationChoiceBox event");
+            if (selectedRace == null || n == null) return;
             Split s = selectedRace.getSplits().getLast();
-            if (s.getTimingLocation().equals(n)) return;
+            if (n.equals(s.getTimingLocation())) return;
             s.setTimingLocation(n);
             raceDAO.updateSplit(s);
             
-            if (s.getTimingLocation().equals(selectedRace.getSplits().getFirst().getTimingLocation())) {
-                maxStartHBox.setVisible(true);
-                updateRaceMaxStartTime(); 
-            } else maxStartHBox.setVisible(false);
+            recalculateResults();
         });
         
+        maxStartTextField.setTooltip(new Tooltip("""
+            How long after their wave starts a read at the start still counts as a runner's start.
+            Any later read there is a split or the finish. Blank for 10 minutes.
+            Only used when the runners come back to the start location."""));
+        maxStartHBox.managedProperty().bind(maxStartHBox.visibleProperty());
         maxStartField = TextFieldFormatters.durationField(maxStartTextField, "[H:]MM:ss");
         maxStartTextField.focusedProperty().addListener((ObservableValue<? extends Boolean> arg0, Boolean oldPropertyValue, Boolean newPropertyValue) -> {
             if (!newPropertyValue) {
@@ -415,7 +420,7 @@ public class FXMLRaceDetailsController {
         splitDistanceTableColumn.setCellValueFactory((c) -> {return c.getValue().splitDistanceProperty();});
         splitDistanceTableColumn.setComparator(new AlphanumericComparator());
         
-        raceSplitsTableView.setPlaceholder(new Label("No race splits have been defined yet"));
+        raceSplitsTableView.setPlaceholder(new Label("No splits have been defined yet"));
         
         // Double Click to fire off the edit dialog
         raceSplitsTableView.setRowFactory(t -> {
@@ -431,14 +436,6 @@ public class FXMLRaceDetailsController {
         addSplitButton.setOnAction(event -> addSplit());
         deleteSplitButton.setOnAction(event -> deleteSplit());
         editSplitButton.setOnAction(event -> editSplit());
-        
-        splitUpdateResultsButton.visibleProperty().set(false);
-        
-        splitUpdateResultsButton.setOnAction((event) -> {
-            ResultsDAO.getInstance().reprocessRaceResults(selectedRace);
-            splitUpdateResultsButton.visibleProperty().set(false);
-        });
-        
         
         TextFieldFormatters.integerField(startBibTextField, false);
         startBibTextField.focusedProperty().addListener((ObservableValue<? extends Boolean> arg0, Boolean oldPropertyValue, Boolean newPropertyValue) -> {
@@ -460,16 +457,8 @@ public class FXMLRaceDetailsController {
         
 
         
-        updateResultsButton.visibleProperty().set(false);
-        
-        updateResultsButton.setOnAction((event) -> {
-            ResultsDAO.getInstance().reprocessRaceResults(selectedRace);
-            updateResultsButton.visibleProperty().set(false);
-        });
-        
-        
         // Segment table stuff
-        raceSegmentsTableView.setPlaceholder(new Label("No race segments have been defined yet"));
+        raceSegmentsTableView.setPlaceholder(new Label("No segments have been defined yet"));
                 
         segmentNameTableColumn.setCellValueFactory(s -> s.getValue().segmentNameProperty());
         segmentDistanceTableColumn.setCellValueFactory(s -> s.getValue().distanceStringProperty());
@@ -645,9 +634,7 @@ public class FXMLRaceDetailsController {
             finishLocationComboBox.getSelectionModel().select(raceSplits.getLast().getTimingLocation());
             //minFromLastSplitTextField.setText(DurationFormatter.durationToString(raceSplits.get(raceSplits.size()-1).splitMinTimeDuration()));
             
-            if (raceSplits.getFirst().getTimingLocation().equals(raceSplits.getLast().getTimingLocation())) maxStartHBox.setVisible(true);
-            else maxStartHBox.setVisible(false);
-            
+            maxStartHBox.setVisible(selectedRace.startLocationIsUsedAgain());
             maxStartTextField.setText(selectedRace.raceMaxStartProperty().getValueSafe());
             
             //Setup the start time
@@ -750,10 +737,7 @@ public class FXMLRaceDetailsController {
         
             raceSplitsListener=(ListChangeListener.Change<? extends Split> c) -> {
                 logger.debug("Splits have changed");
-                if (!ResultsDAO.getInstance().getResults(selectedRace.getID()).isEmpty())updateResultsButton.visibleProperty().set(true);
-                
-                if (raceSplits.getFirst().getTimingLocation().equals(raceSplits.getLast().getTimingLocation())) maxStartHBox.setVisible(true);
-                else maxStartHBox.setVisible(false);
+                maxStartHBox.setVisible(selectedRace.startLocationIsUsedAgain());
             };
             raceSplits.addListener(raceSplitsListener);
             
@@ -765,6 +749,16 @@ public class FXMLRaceDetailsController {
         }
     }
     
+    // The stored results depend on the waves, the splits, and the locations 
+    private void recalculateResults(){
+        maxStartHBox.setVisible(selectedRace.startLocationIsUsedAgain());
+        ResultsDAO.getInstance().reprocessRaceResults(selectedRace);
+    }
+    
+    private List<Integer> splitOrder(){
+        return selectedRace.getSplits().stream().sorted(Comparator.comparing(Split::getPosition)).map(Split::getID).toList();
+    }
+
     public void updateRaceName(){
         selectedRace.setRaceName(raceNameTextField.getText());
         raceDAO.updateRace(selectedRace);
@@ -823,7 +817,7 @@ public class FXMLRaceDetailsController {
         //selectedRace.setRaceStart(raceStartTimeTextField.getText());
         //raceDAO.updateRace(selectedRace);
         raceDAO.updateWave(raceWaves.get(0));
-        ResultsDAO.getInstance().reprocessWaveResults(raceWaves.get(0));
+        recalculateResults();
     }
     
     
@@ -851,6 +845,7 @@ public class FXMLRaceDetailsController {
         }
         maxStartTextField.setText(selectedRace.raceMaxStartProperty().getValueSafe());
         raceDAO.updateRace(selectedRace); 
+        recalculateResults();
     }
     
     public void updateRaceCutoffTime(){
@@ -913,6 +908,7 @@ public class FXMLRaceDetailsController {
         
         
         raceDAO.addWave(wave);
+        recalculateResults();
     }
     
     public void editWave(){
@@ -967,7 +963,7 @@ public class FXMLRaceDetailsController {
         row++;
         
         // Last Bib
-        Label endBibLabel = new Label("Start Bib");
+        Label endBibLabel = new Label("End Bib");
         TextField endBibTextField = new TextField();
         
         TextFieldFormatters.integerField(endBibTextField, false);
@@ -977,6 +973,11 @@ public class FXMLRaceDetailsController {
         dialogGrid.add(endBibTextField, 1, row);
         GridPane.setHalignment(endBibLabel, HPos.LEFT);
         GridPane.setHalignment(endBibTextField, HPos.LEFT);
+        row++;
+        
+        Label bibNoteLabel = new Label("The bib range is only used for participants that are added later.\nThose who are already in a wave stay there.");
+        bibNoteLabel.setStyle("-fx-font-size: 11px;");
+        dialogGrid.add(bibNoteLabel, 0, row, 2, 1);
         
         
         
@@ -997,6 +998,7 @@ public class FXMLRaceDetailsController {
             // Name
             w.setWaveName(nameTextField.textProperty().getValueSafe());
             // start time
+            String oldStart = w.getWaveStart();
             w.setWaveStart(waveStartField.getValue().format(DateTimeFormatter.ISO_LOCAL_TIME));
             // start bib
             w.setWaveAssignmentStart(startBibTextField.textProperty().getValueSafe());
@@ -1004,6 +1006,8 @@ public class FXMLRaceDetailsController {
             w.setWaveAssignmentEnd(endBibTextField.textProperty().getValueSafe());
        
             raceDAO.updateWave(w);
+            
+            if (!w.getWaveStart().equals(oldStart)) recalculateResults();
         }
     }
     
@@ -1031,6 +1035,7 @@ public class FXMLRaceDetailsController {
             alert.showAndWait();
         } else {
             raceDAO.removeWave(w); 
+            recalculateResults();
         }
     }
     
@@ -1064,6 +1069,7 @@ public class FXMLRaceDetailsController {
             newSplit.setPosition(numSplits -1); 
         }
         raceDAO.addSplit(newSplit);
+        recalculateResults();
     }
     
     public void deleteSplit(){
@@ -1082,12 +1088,25 @@ public class FXMLRaceDetailsController {
         });
         
         if (segmentsUsing.isEmpty().get()) {
+            
+            List<TimeOverride> overrides = TimingDAO.getInstance().getOverridesBySplits(deleteMe);
+            if (!overrides.isEmpty()) {
+                Alert alert = new Alert(AlertType.CONFIRMATION);
+                alert.setTitle("Remove Split");
+                alert.setHeaderText("Remove the selected split?");
+                alert.setContentText("There " + (overrides.size() == 1 ? "is 1 time override" : "are " + overrides.size() + " time overrides") 
+                        + " for this split. " + (overrides.size() == 1 ? "It" : "They") + " will be removed as well.");
+                if (alert.showAndWait().filter(b -> b == ButtonType.OK).isEmpty()) return;
+            }
+
             Split s;
             Iterator<Split> deleteMeIterator = deleteMe.iterator();
             while (deleteMeIterator.hasNext()) {
                 s = deleteMeIterator.next();
                 raceDAO.removeSplit(s); 
             }
+            TimingDAO.getInstance().deleteOverrides(overrides);
+            recalculateResults();
         } else {
             Alert alert = new Alert(AlertType.INFORMATION);
             alert.setTitle("Unable to Remove Split");
@@ -1214,14 +1233,23 @@ public class FXMLRaceDetailsController {
         TextField cutoffTimeTextField = new TextField(DurationFormatter.durationToString(s.splitCutoffDuration()));
         TemporalField<Duration> cutoffTimeField = TextFieldFormatters.durationField(cutoffTimeTextField, "H:MM[:ss[.SSS]]");
         cutoffTimeTextField.setPrefWidth(100);
-        ToggleSwitch absoluteToggleSwitch = new ToggleSwitch("Relative to Start");
-        absoluteToggleSwitch.setSelected(s.getSplitCutoffIsRelative());
-        cutoffHBox.getChildren().setAll(cutoffTimeTextField, absoluteToggleSwitch);
+        final String elapsed = "Elapsed from start";
+        final String clock = "Clock time";
+        ChoiceBox<String> cutoffTypeChoiceBox = new ChoiceBox<>(FXCollections.observableArrayList(elapsed, clock));
+        cutoffTypeChoiceBox.setValue(s.getSplitCutoffIsRelative() ? elapsed : clock);
+        cutoffHBox.getChildren().setAll(cutoffTimeTextField, cutoffTypeChoiceBox);
 
         dialogGrid.add(splitCutoffLabel, 0, row);
         dialogGrid.add(cutoffHBox,1, row);
         GridPane.setHalignment(splitCutoffLabel, HPos.LEFT);
         GridPane.setHalignment(cutoffHBox, HPos.LEFT);
+        row++;
+        
+        Label cutoffNoteLabel = new Label("Hours since midnight on the race date.\n2 PM is 14:00, and 2 PM on the second day is 38:00.");
+        cutoffNoteLabel.setStyle("-fx-font-size: 11px;");
+        cutoffNoteLabel.visibleProperty().bind(cutoffTypeChoiceBox.valueProperty().isEqualTo(clock));
+        cutoffNoteLabel.managedProperty().bind(cutoffNoteLabel.visibleProperty());
+        dialogGrid.add(cutoffNoteLabel, 1, row);
 
         row++;
 
@@ -1276,6 +1304,10 @@ public class FXMLRaceDetailsController {
         Optional<ButtonType> result = dialog.showAndWait();
         if (result.get() == saveButtonType ) {
             
+            TimingLocation oldLocation = s.getTimingLocation();
+            Duration oldMinTime = s.splitMinTimeDuration();
+            List<Integer> oldOrder = splitOrder();
+            
             // Split Name
             if (!nameTextField.getText().isBlank()) s.setSplitName(nameTextField.getText());
             
@@ -1298,7 +1330,7 @@ public class FXMLRaceDetailsController {
                 s.setSplitCutoff(cutoffTimeField.getValue() == null ? 0L : cutoffTimeField.getValue().toNanos());
             }
             
-            s.setSplitCutoffIsRelative(absoluteToggleSwitch.selectedProperty().getValue());
+            s.setSplitCutoffIsRelative(elapsed.equals(cutoffTypeChoiceBox.getValue()));
 
             // Mandatory Split
             s.setMandatorySplit(mandatoryToggleSwitch.selectedProperty().getValue());
@@ -1307,6 +1339,11 @@ public class FXMLRaceDetailsController {
             s.setIgnoreTime(ignoreToggleSwitch.selectedProperty().getValue());
             
             raceDAO.updateSplit(s);
+            
+            // Everything else is only looked at when the results are scored
+            if (!Objects.equals(oldLocation, s.getTimingLocation()) 
+                    || !oldMinTime.equals(s.splitMinTimeDuration())
+                    || !oldOrder.equals(splitOrder())) recalculateResults();
         }
     }
     

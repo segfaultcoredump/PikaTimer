@@ -23,8 +23,6 @@ import org.pikatimer.race.CourseRecord;
 import org.pikatimer.race.Race;
 import org.pikatimer.race.RaceDAO;
 import org.pikatimer.race.Wave;
-import org.pikatimer.timing.CookedTimeData;
-import org.pikatimer.timing.Split;
 import org.pikatimer.timing.TimeOverride;
 import org.pikatimer.timing.TimeOverrideType;
 import org.pikatimer.timing.TimingDAO;
@@ -37,9 +35,11 @@ import static java.lang.Boolean.TRUE;
 import java.time.Duration;
 import java.time.LocalTime;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -49,7 +49,10 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.FutureTask;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -59,13 +62,9 @@ import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.ReadOnlyBooleanProperty;
 import javafx.beans.property.ReadOnlyBooleanWrapper;
 import javafx.beans.property.SimpleBooleanProperty;
-import javafx.beans.property.SimpleStringProperty;
-import javafx.beans.property.StringProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.concurrent.Task;
-import org.apache.commons.lang3.ObjectUtils;
-import org.hibernate.Session;
 import org.json.JSONObject;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -78,10 +77,21 @@ public class ResultsDAO {
     private static final Logger logger = LoggerFactory.getLogger(ResultsDAO.class);
     
     private static final BlockingQueue<String> resultsQueue = new ArrayBlockingQueue(100000);
+    // Not a bib. Everything that was queued before it is saved when this comes up. 
+    private static final String RECALCULATED = "\u0000recalculated";
+    private volatile Runnable whenRecalculated = () -> {};
     private static final BlockingQueue<Result> checkForCRQueue = new ArrayBlockingQueue(100000);
     private Map<Integer,ObservableList<Result>> raceResultsMap;
     // What is currently in each race's ObservableList. Only touched on the JavaFX thread.
     private final Map<Integer,Set<Result>> raceResultsMembers = new HashMap<>();
+    
+    // Released once the stored results are in the resultsMap
+    private final CountDownLatch resultsLoaded = new CountDownLatch(1);
+    // What did not make it into the database so far. Only touched by the results thread.
+    private List<Result> unsavedResults = List.of();
+    
+    private final Map<Integer,PendingReports> pendingReports = new HashMap<>();
+    private final Map<Integer,ExecutorService> reportExecutors = new HashMap<>();
     
     // How long to keep collecting bibs for one pass while a bulk change is still arriving
     private static final long MAX_SETTLE_MILLIS = 2000;
@@ -129,7 +139,7 @@ public class ResultsDAO {
         if (busyCount.decrementAndGet() == 0) Platform.runLater(() -> busy.set(busyCount.get() > 0));
     }
     
-    public ObservableList<Result> getResults(Integer raceID) {
+    public synchronized ObservableList<Result> getResults(Integer raceID) {
         
         // if the results list is null, then let's create one,
         // fetch fetch existing datapoints from the DB,
@@ -147,6 +157,9 @@ public class ResultsDAO {
                    logger.debug("ResultsDAO: Runing the getResults querry");
                    final List<Result> results = HibernateUtil.loadReadOnly("from Result");
                     
+                    // There should be one result for a bib in a race
+                    final List<Result> duplicates = new ArrayList<>();
+                    
                     // Group by race so that each race's list gets a single addAll
                     final Map<Integer,List<Result>> loadedByRace = new HashMap<>();
                     results.stream().forEach(r -> {
@@ -156,8 +169,11 @@ public class ResultsDAO {
                         // does not know about it yet... 
                         r.recalcTimeProperties();
                         
-                        if (!resultsMap.containsKey(r.getBib())) resultsMap.put(r.getBib(), new HashMap());
-                        resultsMap.get(r.getBib()).put(r.getRaceID(),r);
+                        if (!resultsMap.containsKey(r.getBib())) resultsMap.put(r.getBib(), new ConcurrentHashMap<>());
+                        if (resultsMap.get(r.getBib()).putIfAbsent(r.getRaceID(),r) != null) {
+                            duplicates.add(r);
+                            return;
+                        }
                         
                         if(!raceResultsMap.containsKey(r.getRaceID())) raceResultsMap.put(r.getRaceID(), FXCollections.observableArrayList(Result.extractor()));
                         
@@ -169,6 +185,7 @@ public class ResultsDAO {
                         loadedByRace.forEach((raceId, list) -> {
                             raceResultsMembers.computeIfAbsent(raceId, k -> new HashSet<>()).addAll(list);
                             raceResultsMap.get(raceId).addAll(list);
+                            LiveScores.request(raceId);
                         });
                         doneLatch.countDown();
                     });
@@ -179,7 +196,20 @@ public class ResultsDAO {
                     } catch (InterruptedException e) {
                         // ignore exception
                     }
-                    reprocessAllCRs();
+                    resultsLoaded.countDown();
+                    
+                    if (!duplicates.isEmpty()) {
+                        logger.warn("Removing {} duplicate results", duplicates.size());
+                        HibernateUtil.saveBatch(duplicates, (s, r) -> s.delete(r), r -> false, r -> {});
+                        // We don't know if we kept the right one
+                        duplicates.forEach(r -> resultsQueue.add(r.getBib()));
+                    }
+                    
+                    try {
+                        reprocessAllCRs();
+                    } catch (Exception e) {
+                        logger.error("Unable to check the course records", e);
+                    }
 
                     logger.debug("ResultsDAO: new result processing thread started");
                     while(true) {
@@ -202,6 +232,7 @@ public class ResultsDAO {
                             } while ((timingDAO.isBusy() || (drained > 0 && pendingBibs.size() > FxBulk.UPDATE_THRESHOLD)) 
                                     && System.currentTimeMillis() < settleDeadline);
                             
+                            final boolean recalculated = pendingBibs.remove(RECALCULATED);
                             logger.debug("ResultsDAO ProcessNewResult Thread: Processing: " + pendingBibs.size());
                             
                             final boolean bulk = pendingBibs.size() > FxBulk.UPDATE_THRESHOLD;
@@ -236,33 +267,8 @@ public class ResultsDAO {
                                 // Only touch the database for the results that actually changed.
                                 List<Result> changedResults = processed.stream().filter(pb -> pb.changed()).map(pb -> pb.result()).collect(Collectors.toList());
                                 logger.debug("ResultsDAO ProcessNewResult Thread: " + changedResults.size() + " of " + processed.size() + " results changed");
-                                if (!changedResults.isEmpty()) {
-                                    try {
-                                        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-                                        s.beginTransaction();
-                                        int count = 0;
-                                        Iterator<Result> addIterator = changedResults.iterator();
-                                        while (addIterator.hasNext()) {
-                                            Result c = addIterator.next();
-                                            if (c.isEmpty() && c.getID() != null) {    
-                                                logger.trace("Deleting " + c.getBib());
-                                                s.delete(c);    
-                                                resultsMap.get(c.getBib()).remove(c.getRaceID());
-                                            } else {                    
-                                                logger.trace("Saving " + c.getBib());
-                                                s.saveOrUpdate(c);                                        
-                                            }
-                                            if (++count % 100 == 0) {
-                                                //flush a batch of updates and release memory:
-                                                s.flush();
-                                                s.clear();
-                                            }
-                                        }
-                                        s.getTransaction().commit();                                
-                                    } catch (Exception e) {
-                                        logger.error("ResultsDAO ProcessNewResult Thread: Unable to save results", e);
-                                    } 
-                                }
+                                saveResults(changedResults);
+                                if (recalculated && unsavedResults.isEmpty()) whenRecalculated.run();
 
                                 processed.stream().forEach(pb -> {
                                     Integer raceID = pb.result().getRaceID();
@@ -285,6 +291,7 @@ public class ResultsDAO {
                                 if (!r.isEmpty() && r.getFinish()>0) {
                                     String raceName = "";
                                     Race race = RaceDAO.getInstance().getRaceByID(r.getRaceID());
+                                    if (race == null || participantDAO.getParticipantByBib(r.getBib()) == null) return;
                                     
                                     if (RaceDAO.getInstance().listRaces().size() > 1) raceName = race.getRaceName();
                                         
@@ -300,7 +307,8 @@ public class ResultsDAO {
                                     HTTPServices.getInstance().publishEvent("RESULT", json);
                                 }
                             });
-                            processed.forEach(pb -> checkForCRQueue.add(pb.result()));
+                            // If it is full then so be it. The times are what matters.
+                            processed.forEach(pb -> checkForCRQueue.offer(pb.result()));
                             
                             Thread.sleep(100); 
                         } catch (InterruptedException ex) {
@@ -328,10 +336,10 @@ public class ResultsDAO {
                     Integer sleepTime = 15000; // 15 seconds
                     logger.debug("ResultsDAO: new CR checking thread started");
                     while(true) {
-                        for(Race race: RaceDAO.getInstance().listRaces()){
-                            if (race.getCourseRecords().size()>0) sleepTime = 1000; // reset the sleep time
-                        }
                         try {
+                            for(Race race: RaceDAO.getInstance().listRaces()){
+                                if (race.getCourseRecords().size()>0) sleepTime = 1000; // reset the sleep time
+                            }
                             
                             List<Result> newResults = new ArrayList();
                             newResults.add(checkForCRQueue.take());
@@ -342,12 +350,19 @@ public class ResultsDAO {
                             checkForCRQueue.drainTo(newResults);
 
                             newResults.forEach(r -> {
-                                RaceDAO.getInstance().getRaceByID(r.getRaceID()).getCourseRecords().forEach(cr -> {
-                                    Result existing = cr.newRecord().get();
+                                // The race may have been deleted by now
+                                Race race = RaceDAO.getInstance().getRaceByID(r.getRaceID());
+                                if (race == null) return;
+                                race.getCourseRecords().forEach(cr -> {
+                                    try {
+                                        Result existing = cr.newRecord().get();
                                         cr.checkRecord(r);
-                                    Result newRes = cr.newRecord().getValue();
-                                    if (existing != null && (newRes == null || !existing.getBib().equals(newRes.getBib()))) {
-                                        existing.getCourseRecords().remove(cr);
+                                        Result newRes = cr.newRecord().getValue();
+                                        if (existing != null && (newRes == null || !existing.getBib().equals(newRes.getBib()))) {
+                                            existing.getCourseRecords().remove(cr);
+                                        }
+                                    } catch (Exception e) {
+                                        logger.error("ResultsDAO LookforCRs Thread: Unable to check bib {}", r.getBib(), e);
                                     }
                                 });
                             });
@@ -355,6 +370,8 @@ public class ResultsDAO {
                             Thread.sleep(sleepTime); 
                         } catch (InterruptedException ex) {
                             logger.debug("Interrupted",ex);
+                        } catch (Exception ex) {
+                            logger.error("ResultsDAO LookforCRs Thread: Unexpected exception", ex);
                         }
                         
                         
@@ -379,6 +396,34 @@ public class ResultsDAO {
         
     }
     
+    
+    /**
+     * Save the results that changed and delete the ones that no longer have any 
+     * times. Only the results thread calls this. 
+     */
+    private void saveResults(List<Result> changed) {
+        // The ones that did not work the last time get another chance
+        List<Result> batch = new ArrayList<>(changed);
+        unsavedResults.stream().filter(r -> !changed.contains(r)).forEach(batch::add);
+        // Never made it into the database, so there is nothing to delete
+        batch.removeIf(r -> r.isEmpty() && r.getID() == null);
+        
+        unsavedResults = HibernateUtil.saveBatch(batch, 
+                (s, r) -> {
+                    if (r.isEmpty()) s.delete(r);
+                    else s.saveOrUpdate(r);
+                }, 
+                r -> r.getID() == null, 
+                r -> {
+                    r.setID(null);
+                    r.setSplitMap(new HashMap<>(r.getSplitMap()));
+                });
+        if (!unsavedResults.isEmpty()) logger.error("{} results are not saved yet", unsavedResults.size());
+        
+        // The deleted ones start over with a new Result
+        batch.stream().filter(r -> r.isEmpty() && !unsavedResults.contains(r))
+                .forEach(r -> resultsMap.get(r.getBib()).remove(r.getRaceID(), r));
+    }
     
     /**
      * Push a batch of recalculated results into the per-race ObservableLists. 
@@ -424,6 +469,7 @@ public class ResultsDAO {
                 logger.debug("ResultsDAO bulk publish for race " + raceID + ": " + batch.size() + " results, " + added.size() + " new, " + removed.size() + " removed");
                 FxBulk.replace(list, removed::contains, added);
             }
+            LiveScores.request(raceID);
         });
     }
     
@@ -480,502 +526,165 @@ public class ResultsDAO {
         
     }
     
-    public void clearResultsByParticipant(Participant p){
-        
-    }
-        
-        
     public void reprocessAllResults(){
         resultsQueue.addAll(resultsMap.keySet());
     }    
     
-    public void reprocessWaveResults(Wave w) {
-        participantDAO.listParticipants().stream().filter(p -> p.getWaveIDs().contains(w.getID())).forEach(p2 -> resultsQueue.add(p2.getBib()));
-    }
+    /** 
+     * Recalculate everybody that is in a race, and those that have a result from 
+     * when they were. Call this from the JavaFX thread. 
+     */
     public void reprocessRaceResults(Race r) {
-        r.getWaves().stream().forEach(w -> {reprocessWaveResults(w);});
+        Set<Integer> waves = r.getWaves().stream().map(Wave::getID).collect(Collectors.toSet());
+        Set<String> bibs = bibsWithResults(r);
+        participantDAO.listParticipants().stream()
+                .filter(p -> p.getWaveIDs().stream().anyMatch(waves::contains))
+                .forEach(p -> bibs.add(p.getBib()));
+        resultsQueue.addAll(bibs);
     }
     
-    // This is absolutely ugly. I hope it works... 
+    /** Does the event file have any results in it? */
+    public boolean hasStoredResults() {
+        return HibernateUtil.fromTransaction(s -> s.createQuery("select count(*) from Result", Long.class).uniqueResult()) > 0;
+    }
+    
+    /** Every bib with a stored result for this race */
+    public Set<String> bibsWithResults(Race r) {
+        Set<String> bibs = new HashSet<>();
+        resultsMap.forEach((bib, results) -> {
+            if (results.containsKey(r.getID())) bibs.add(bib);
+        });
+        return bibs;
+    }
+    
+    /** 
+     * Start over with every result we have or could have. Waits for the data to 
+     * be loaded first, so it does its work in the background. 
+     * 
+     * @param whenSaved called once all of the new results are in the database
+     */
+    public void recalculateAll(Runnable whenSaved) {
+        beginBusy();
+        whenRecalculated = whenSaved;
+        List<String> participants = participantDAO.listParticipants().stream().map(Participant::getBib).toList();
+        Thread t = new Thread(() -> {
+            try {
+                raceDAO.listRaces().stream().findFirst().ifPresent(r -> getResults(r.getID())); // starts the results thread
+                resultsLoaded.await();
+                Set<String> bibs = new HashSet<>(participants);
+                bibs.addAll(resultsMap.keySet());
+                bibs.addAll(timingDAO.getAllBibs());
+                bibs.remove("");
+                logger.info("Recalculating the results for {} bibs", bibs.size());
+                resultsQueue.addAll(bibs);
+                resultsQueue.add(RECALCULATED);
+            } catch (InterruptedException ex) {
+                logger.warn("Interrupted", ex);
+            } finally {
+                endBusy();
+            }
+        }, "Thread-recalculateAll");
+        t.setDaemon(true);
+        t.start();
+    }
+    
+    // Look up everything we know about a bib and hand it to the ResultCalculator
     private void processBib(String bib){
         logger.trace("ResultsDAO.processBib: " + bib);
-        //List<Result> resultsList = new ArrayList<>();
         
-        if (!resultsMap.containsKey(bib)) {
-            resultsMap.put(bib,new HashMap());
-        } else {
-            resultsMap.get(bib).keySet().forEach(k -> {
-                resultsMap.get(bib).get(k).clearTimes();
-            });
-        }
+        Map<Integer,Result> results = resultsMap.computeIfAbsent(bib, k -> new ConcurrentHashMap<>());
+        results.values().forEach(Result::clearTimes);
         
         Participant p = participantDAO.getParticipantByBib(bib);
         if (p == null) return;
         logger.trace("Processing " + p.fullNameProperty().getValueSafe());
         
-        Set<Integer> waves = p.getWaveIDs();
-        if (waves.isEmpty()) return;
-        
         if (p.getStatus().equals(Status.DNS)) return; // They did not start
+        if (timingDAO.getCookedTimesByBib(bib).isEmpty() && timingDAO.getOverridesByBib(bib).isEmpty()) return;
         
-        Optional<List<TimeOverride>> bibOverrides = timingDAO.getOverridesByBib(bib);
-        if (timingDAO.getCookedTimesByBib(bib).isEmpty() && ! bibOverrides.isPresent()) {
-            return;
-        }
-        
-        Map<Integer,Duration> overrideMap = new HashMap();
-        if (bibOverrides.isPresent()) {
-            bibOverrides.get().forEach(to -> {
-                if (TimeOverrideType.OVERRIDE.equals(to.getOverrideType())) {
-                    if (!to.getRelative()) {
-                        overrideMap.put(to.getSplitId(), to.getTimestamp());
-                        logger.debug("Override found for splitID of " + to.getSplitId() + " for " + to.getTimestamp());
-                    } else {
-                        // we have to convert the relative -> actual time
-                        logger.debug("Relative override found for splitID of " + to.getSplitId() + " for " + to.getTimestamp());
-                        overrideMap.put(to.getSplitId(), to.getTimestamp().negated());
-                    }
-                }
-            });
-        }
-        
-        
-        //get a list of times and backup times
-        List<CookedTimeData> allTimesList = new ArrayList(timingDAO.getCookedTimesByBib(bib)); 
-        List<CookedTimeData> timesList = allTimesList.stream().filter(c -> !c.getBackupTime()).collect(Collectors.toList());
-        List<CookedTimeData> backupTimesList = allTimesList.stream().filter(c -> c.getBackupTime()).collect(Collectors.toList());
-        timesList.sort((p1, p2) -> p1.getTimestamp().compareTo(p2.getTimestamp()));
-        backupTimesList.sort((p1, p2) -> p1.getTimestamp().compareTo(p2.getTimestamp()));
-        
-        logger.debug("ResultsDAO.processBib: " + bib + " we have " + timesList.size() + " times");
-        for (CookedTimeData c: timesList){
-            logger.debug(" " + c.getTimestamp().toString());
-        }
-        waves.forEach(i -> {
-            logger.trace("Processing waveID " + i); 
+        p.getWaveIDs().forEach(i -> {
+            Wave wave = raceDAO.getWaveByID(i);
+            if (wave == null) return;
+            Race race = wave.getRace();
             
-            Boolean hasOverrides = false;
-            Race race = raceDAO.getWaveByID(i).getRace();
-            Result r = resultsMap.get(bib).get(race.getID());
-            
-            if (r == null ) {
-                r = new Result();
-                r.setBib(bib);
-                r.setRaceID(race.getID());
-                resultsMap.get(bib).put(r.getRaceID(), r);
-            }
-            
-            
-            
-            Duration waveStart = Duration.between(LocalTime.MIDNIGHT, RaceDAO.getInstance().getWaveByID(i).waveStartProperty());
-            Duration maxWaveStart = waveStart.plus(Duration.ofHours(1)); //FIX THIS!
-            logger.trace("ResultsDAO.processBib: " + r.getBib() + " waveStart: " + waveStart + " maxWaveStart" + maxWaveStart);
-            List<Split> splits = race.getSplits();
-            
-            r.setWaveStartDuration(waveStart);
-            
-            Iterator<CookedTimeData> times = timesList.iterator();
-            Split[] splitArray = splits.toArray(new Split[splits.size()]); 
-            Integer splitIndex = 0;
-            
-            Duration[] overrides = new Duration[splits.size()];
-            for (int o = 0; o  < splits.size(); o++) {
-                overrides[o] = overrideMap.get(splitArray[o].getID());
-                if (overrides[o] != null) {
-                    logger.trace("Found an override for split " + o + " of time " + overrides[o].toString());
-                    hasOverrides = true;
-                }
-            }
-            
-            // do we have an override for the start?
-            Boolean startTimeFound = false;
-            if (hasOverrides && overrides[0] != null) {
-                waveStart = overrides[0];
-                r.setStartDuration(waveStart);
-                r.setWaveStartDuration(waveStart);
-                r.setSplitTime(0, waveStart);
-                logger.trace("Found start time override of " + overrides[0].toString());
-                
-                // Adjust all relative overrides to actual
-                for (int o = 1; o < splits.size(); o++) {
-                    if (overrides[o] != null && overrides[o].isNegative()) {
-                        overrides[o] = waveStart.plus(overrides[o].negated());
-                    }
-                }
-                
-                startTimeFound = true;
-
-                splitIndex = 1; 
-            }
-            
-            // pre-fill any intermediate splits
-//            if (hasOverrides) {
-//                for (int o = 1; o < splits.size()-1; o++) {
-//                    if (overrides[o] != null) {
-//                        logger.debug("Found split time override of " + overrides[o].toString() + " for the " + o + " split");
-//                        r.setSplitTime(o+1, overrides[o]);
-//                    }
-//                }
-//            }
-            
-            // Finish overrides get taken care of after the main while loop.... 
-            
-            CookedTimeData ctd = null;
-            if (times.hasNext()) ctd = times.next();
-            
-            
-            
-            while(ctd != null) {
-                logger.debug("ResultsDAO.processBib: Looking at: " + r.getBib() + " " + ctd.getTimestamp());
-                
-                // is there an override time for a future split that is before 
-                // the time in the ctd? If so, advance to the split after that 
-                // and consume the times
-                if (hasOverrides) {
-                    
-                    if (!startTimeFound && splitIndex > 0) {
-                        // Adjust all relative overrides to actual
-                        
-                        for (int o = 1; o < splits.size(); o++) {
-                            if (overrides[o] != null && overrides[o].isNegative()) {
-                                overrides[o] = r.getStartDuration().plus(overrides[o].negated());
-                            }
-                        }
-                        startTimeFound = true;
-                    }
-                    
-                    for (int ot = splitIndex; ot < splits.size(); ot++) {
-                        
-                        // MIN_TIME_TO_SPLIT
-                        Duration backWindowDuration = Duration.ofMinutes(5);
-                        Duration forwardWindowDuration = Duration.ofMinutes(5);
-                        if (ot <splits.size()-1 && !Duration.ZERO.equals(splitArray[ot+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[ot+1].splitMinTimeDuration();} 
-                        if (!Duration.ZERO.equals(splitArray[ot].splitMinTimeDuration())) { backWindowDuration = splitArray[ot].splitMinTimeDuration();} 
-                        
-                        if (overrides[ot] != null && !overrides[ot].isNegative() && overrides[ot].minus(backWindowDuration).compareTo(ctd.getTimestamp()) < 0) {
-                            splitIndex= ot;
-                            r.setSplitTime(splitArray[splitIndex].getPosition(), overrides[splitIndex]);
-                            logger.debug("Found an override for " + splitIndex + " that is too close to the current times");
-
-                            
-                            Duration splitMax = overrides[ot].plus(forwardWindowDuration); 
-
-                            // now consume the rest of the hits at this split until we 
-                            // hit the max time for this split
-                            do { 
-                                logger.debug("Tossing ctd from " + ctd.getTimingLocationId() + " at " + ctd.getTimestamp());
-                                if (times.hasNext()) ctd = times.next();
-                                else ctd = null;
-                            } while (ctd != null && ctd.getTimestamp().compareTo(splitMax) < 0 );
-                            splitIndex++;
-                            logger.debug("splitIndex now set to " + splitIndex);
-                        }
-                    }
-                } 
-                
-                
-                if (ctd == null || splitIndex >= splits.size()) {
-                    break; // we ate all of the cooked times
-                } else if (hasOverrides && overrides[splitIndex] != null) {
-                    logger.trace("We have an override for " + splitIndex + " incrementing and moving on.");
-                    r.setSplitTime(splitArray[splitIndex].getPosition(), overrides[splitIndex]);
-                    
-                    // MIN_TIME_TO_SPLIT
-                    Duration forwardWindowDuration = Duration.ofMinutes(5);
-                    if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-                        
-                    Duration splitMax = overrides[splitIndex].plus(forwardWindowDuration); 
-                    while (ctd != null && splitMax.compareTo(ctd.getTimestamp()) > 0 ) {
-                        if (times.hasNext()) ctd = times.next();
-                        else ctd = null;
-                    }
-                    
-                    splitIndex++; // we pre-filled the split times earlier
-                } else if (ctd.getTimestamp().compareTo(waveStart) < 0 ) {
-                    logger.debug("ResultsDAO.processBib: tossing ctd's that were before the wave start");
-                    // This will eat all times before the start time.
-                    while (ctd != null && ctd.getTimestamp().compareTo(waveStart) < 0) {
-                        logger.debug("Tossing pre-start time of " + ctd.getTimestamp().toString());
-                        if (splitIndex == 0 && ctd.getTimingLocationId().equals(splitArray[splitIndex].getTimingLocationID())) r.setSplitTime(splitIndex, ctd.getTimestamp());
-                        if (times.hasNext()) ctd = times.next();
-                        else ctd = null;
-                    }
-                    
-                    // If the next CTD is not for the start line... start tossing up to the min time to the first split. 
-                    if (ctd != null && splitIndex == 0 && !ctd.getTimingLocationId().equals(splitArray[splitIndex].getTimingLocationID())){
-                        
-                        // We don't really have a start time, so eat any times toward the next split under the min_tim_to_split value
-                        
-                        // MIN_TIME_TO_SPLIT
-                        Duration forwardWindowDuration = Duration.ofMinutes(5);
-                        if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-
-                        Duration splitMax = waveStart.plus(forwardWindowDuration);  
-                        logger.debug("Start forward splitMax is now " + DurationFormatter.durationToString(splitMax));
-                        // now consume the rest of the hits at this split until we 
-                        // either hit another location or hit the max
-                        while (ctd != null && ctd.getTimestamp().compareTo(splitMax) < 0 ) { 
-                            logger.debug("  Tossing " + ctd.getTimestamp().toString());
-                            if (times.hasNext()) ctd = times.next();
-                            else ctd = null;
-                        } ;
-                        
-                    }
-                    
-                } else if (Objects.equals(ctd.getTimingLocationId(), splitArray[splitIndex].getTimingLocationID())) {
-                    logger.trace("ResultsDAO.processBib: timing Location ID's match!");
-
-                    if (splitIndex == 0) { // start line
-
-                         // consume times, record the last one up to maxWaveStart 
-                         // or we find a different locationID
-                        do { 
-                            logger.trace("ResultsDAO.processBib: start time: " + ctd.getTimestamp());
-                            r.setSplitTime(splitIndex, ctd.getTimestamp());
-                            r.setStartDuration(ctd.getTimestamp());
-                            if (times.hasNext()) ctd = times.next();
-                            else ctd = null;
-                        } while (ctd != null && (ctd.getTimingLocationId() == splitArray[splitIndex].getTimingLocationID() && ctd.getTimestamp().compareTo(maxWaveStart) < 0) );
-                    
-                        // MIN_TIME_TO_SPLIT
-                        Duration forwardWindowDuration = Duration.ofMinutes(5);
-                        if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-
-                        Duration splitMax = r.getStartDuration().plus(forwardWindowDuration);  
-                        logger.debug("Start forward splitMax is now " + DurationFormatter.durationToString(splitMax));
-                        // now consume the rest of the hits at this split until we 
-                        // either hit another location or hit the max
-                        while (ctd != null && ctd.getTimestamp().compareTo(splitMax) < 0 ){ 
-                            logger.debug("  Tossing " + ctd.getTimestamp().toString() + ": less than the splitMax");
-                            if (times.hasNext()) ctd = times.next();
-                            else ctd = null;
-                        } ;
-                    
-                    } else if (splitIndex == splits.size() -1 ) { // finish line
-                        logger.trace("We made it to the finish line!");
-                        r.setFinishDuration(ctd.getTimestamp());
-                        break; // we are done!
-                    } else {
-                        // we matched a split. 
-                        logger.debug("We are at split " + splitIndex + " in " + ctd.getTimestamp());
-                        r.setSplitTime(splitArray[splitIndex].getPosition(), ctd.getTimestamp());
-                        
-                        // MIN_TIME_TO_SPLIT
-                        Duration forwardWindowDuration = Duration.ofMinutes(5);
-                        if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-
-                        Duration splitMax = ctd.getTimestamp().plus(forwardWindowDuration);  
-                        
-                        // now consume the rest of the hits at this split until we 
-                        // either hit another location or hit the max
-                        do { 
-                            if (times.hasNext()) ctd = times.next();
-                            else ctd = null;
-                        } while (ctd != null && ctd.getTimestamp().compareTo(splitMax) < 0 );
-                        splitIndex++;
-                    }
-                } else { // walk the splitArray until we get a match
-                     logger.debug("   Bumping the split index up from " + splitIndex);
-                    Integer orgIndex  = splitIndex;
-                    while (splitIndex < splits.size() && ctd.getTimingLocationId() != splitArray[splitIndex].getTimingLocationID()) splitIndex++;
-                     logger.debug("      to " + splitIndex);
-                    
-                    if (splitIndex == splits.size()) {
-                         logger.debug("oops, we hit the bottom, reset the splitIndex to " + orgIndex);
-                        // Ok, so the current timing location is never used again. Odds are they just sat around
-                        // there too long. Let's fix that
-                        splitIndex = orgIndex;
-                        Integer orgCTDLocation = ctd.getTimingLocationId() ;
-                        do { 
-                            if (times.hasNext()) ctd = times.next();
-                            else ctd = null;
-                        } while (ctd != null && orgCTDLocation == ctd.getTimingLocationId());
-                    }
-                    
-                }
-                
-                if (splitIndex >= splits.size()) break; // failsafe to make sure we didn't run out of splits
-                
-            }
-            
-            // we processed every time so far
-            
-            // This should have been done before _unless_ there were no chip times
-            for (int o = 1; o < splits.size(); o++) {
-                if (overrides[o] != null && overrides[o].isNegative()) {
-                    overrides[o] = r.getStartDuration().plus(overrides[o].negated());
-                }
-            }
-            
-            // fill any intermediate splits
-            // ibid
-            if (hasOverrides) {
-                for (int o = 1; o < splits.size()-1; o++) {
-                    if (overrides[o] != null) {
-                        logger.trace("Found split time override of " + overrides[o].toString() + " for the " + o + " split");
-                        r.setSplitTime(o+1, overrides[o]);
-                    }
-                }
-            }
-
-            // do we have an override for the finish?
-            if (overrides[splits.size()-1] != null) {
-                
-                // Adjust all relative overrides to actual
-                if (overrides[splits.size()-1].isNegative()) {
-                    overrides[splits.size()-1] = r.getStartDuration().plus(overrides[splits.size()-1].negated());
-                }
-                logger.trace("Found finish time override of " + overrides[splits.size()-1].toString());
-                r.setFinishDuration(overrides[splits.size()-1]);
-            }
-            
-            // Now we are going to walk the times and look for backp times that may be able to fill the gaps.
-            logger.trace("ResultsDAO.processBib: Result: " + r.getBib() + " " + r.getStartDuration() + " -> " + r.getFinishDuration());
-            logger.trace("Backup time processing for bib " + p.getBib() + ". There are " + backupTimesList.size() + " backup reads.");
-            
-            if (backupTimesList.isEmpty()) return;
-            int backupTimeIndex = 0;
-            int maxBackupTimes = backupTimesList.size();
-            CookedTimeData c = backupTimesList.get(backupTimeIndex);; 
-            
-            //fix the start time
-            if(r.getStartDuration().equals(r.getWaveStartDuration())) {
-                // zero gun time, look for a backup
-                Duration maxStart = maxWaveStart;
-                
-                // If we have a 1st split time and there is a minimum time to that split, 
-                // use that to box in the max allowed start time. 
-                if (!r.getSplitTime(1).isZero() && !Duration.ZERO.equals(splitArray[1].splitMinTimeDuration())) { maxStart = r.getSplitTime(1).minus(splitArray[1].splitMinTimeDuration());} 
-
-                
-                while (Objects.equals(c.getTimingLocationId(), splitArray[0].getTimingLocationID()) && c.getTimestamp().compareTo(maxStart) < 0) {
-                    if (r.getStartDuration().compareTo(c.getTimestamp())<0) {
-                        r.setSplitTime(0, c.getTimestamp());
-                        r.setStartDuration(c.getTimestamp());
-                        logger.trace("Backup start time found for bib " + p.getBib());
-                    }
-                    if (backupTimeIndex < maxBackupTimes ) c = backupTimesList.get(backupTimeIndex++);
-                    else break;
-                }
-            }
-            
-            // now fix any intermediate splits
-            
-            Duration lastSeen = r.getStartDuration();
-            //todo next: adjust intermediate splits... 
-            final Participant pa = p;
-            final Result re = r;
-            r.getSplitMap().keySet().forEach(k -> {
-                //.out.println("Bib " + pa.getBib() + " split " + k + " is " + re.getSplitMap().get(k));
+            Result r = results.computeIfAbsent(race.getID(), k -> {
+                Result added = new Result();
+                added.setBib(bib);
+                added.setRaceID(k);
+                return added;
             });
             
-            for (int si = 2; backupTimeIndex < maxBackupTimes  && si < splits.size() ; si++){
-                logger.trace("Evaluating si " + si + " for bib "+ p.getBib());
-                if (!r.getSplitTime(si).isZero() ) {
-                    
-                    // MIN_TIME_TO_SPLIT
-                    Duration forwardWindowDuration = Duration.ofMinutes(5);
-                    if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { forwardWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-
-                    lastSeen = r.getSplitTime(si).plus(forwardWindowDuration); 
-                    logger.trace(" Previously seen at si " + si + " at " + lastSeen);
-
-                    // consume any backup times older than this
-                    while (lastSeen.compareTo(c.getTimestamp()) > 0){
-                        logger.trace(" Tossing backup time at " + c.getTimestamp());
-                        if (backupTimeIndex < maxBackupTimes ) c = backupTimesList.get(backupTimeIndex++);
-                        else break;
-                    }
-                } else { //we have a blank split
-                    logger.trace(" Not seen at si " + si + " last seen at " + lastSeen);
-                    Duration nextSeen = Duration.ZERO;
-                    for (int n = si+1; nextSeen.isZero() && n < splits.size()-1; n++){
-                        nextSeen = r.getSplitTime(n);
-                    }
-                    if (nextSeen.isZero()) r.getFinishDuration(); 
-                    logger.trace(" Seen next at " + nextSeen);
-
-                    while (r.getSplitTime(si).isZero() ){
-                        if (Objects.equals(c.getTimingLocationId(), splitArray[si-1].getTimingLocationID()) ) {
-                            logger.debug(" Split time found for bib " + p.getBib() + " " + c.getTimestamp() + " " + lastSeen + " " + nextSeen);
-                            
-                            // MIN_TIME_TO_SPLIT
-                            Duration backWindowDuration = Duration.ofMinutes(5);
-                             if (splitIndex <splits.size()-1 && !Duration.ZERO.equals(splitArray[splitIndex+1].splitMinTimeDuration())) { backWindowDuration = splitArray[splitIndex+1].splitMinTimeDuration();} 
-
-                            if (c.getTimestamp().compareTo(lastSeen) > 0  && (nextSeen.isZero() || c.getTimestamp().compareTo(nextSeen.minus(backWindowDuration)) < 0)) {
-                                r.setSplitTime(si,c.getTimestamp());
-                                lastSeen=c.getTimestamp();
-                               logger.trace(" Split match found for bib " + p.getBib() + " at " + lastSeen);
-                            }
-                        }
-                        if (backupTimeIndex < maxBackupTimes ) c = backupTimesList.get(backupTimeIndex++);
-                        else { 
-                            //we hit the bottom, reset the backupTimeIndex to zero to restart our search
-                            logger.debug(" Hit backup bottom, restarting search");
-                            backupTimeIndex=0;
-                            break;
-                        };
-                    }
-                }
-            }
+            ResultCalculator.Times t = ResultCalculator.calculate(calculatorInput(bib, race, wave));
             
+            // Nothing but stray reads? Then there is no result. 
+            r.clearTimes();
+            if (!t.isSeen()) return;
             
-            if (backupTimeIndex == maxBackupTimes ) {
-                logger.debug("No more backup times found for bib " + p.getBib());
-                return; // out of backup times
-            } 
-            
-            // now fix the finish time 
-            if (r.getFinishDuration() == null || r.getFinishDuration().isZero()) { // we need a finish time
-                int finishSplit = splits.size()-1;
-                
-                // find the last time we saw this runner
-                for (int si = 1; si < finishSplit; si++ ){
-                    if (r.getSplitTime(si) != Duration.ZERO) lastSeen = r.getSplitTime(si);
-                }
-                backupTimeIndex=0;
-                c = backupTimesList.get(backupTimeIndex++);
-                while (r.getFinishDuration() == null || r.getFinishDuration().isZero() ){
-                    if (Objects.equals(c.getTimingLocationId(), splitArray[finishSplit].getTimingLocationID()) ) {
-                        if (c.getTimestamp().compareTo(lastSeen) > 0) r.setFinishDuration(c.getTimestamp());
-                        logger.debug("Backup finish time found for bib " + p.getBib());
-                    }
-                    if (backupTimeIndex < maxBackupTimes ) c = backupTimesList.get(backupTimeIndex++);
-                    else break;
-                }
-            }
+            r.setStartDuration(t.getStartDuration());
+            r.setWaveStartDuration(t.getWaveStartDuration());
+            t.getSplitMap().forEach(r::setSplitTime);
+            r.setFinishDuration(t.getFinishDuration());
             
             logger.debug("ResultsDAO.processBib: Final Result: " + r.getBib() + " " + r.getStartDuration() + " -> " + r.getFinishDuration());
-            //resultsList.add(r); 
-            //resultsMap.put(bib + " " + r.getRaceID(), r);
-            
         });
         
     }
     
+    /** 
+     * How long before the start of their assigned wave they went off, as a 
+     * negative duration. Null if they did not. 
+     */
+    private static Duration earlyStart(Participant p, Race race) {
+        for (Wave w: race.getWaves()) {
+            if (p.getWaveIDs().contains(w.getID())) return ResultCalculator.earlyStart(calculatorInput(p.getBib(), race, w)).orElse(null);
+        }
+        return null;
+    }
     
+    private static ResultCalculator.Input calculatorInput(String bib, Race race, Wave wave) {
+        // get a list of times and backup times
+        List<ResultCalculator.Read> reads = new ArrayList<>();
+        List<ResultCalculator.Read> backupReads = new ArrayList<>();
+        timingDAO.getCookedTimesByBib(bib).forEach(c -> {
+            (c.getBackupTime() ? backupReads : reads).add(new ResultCalculator.Read(c.getTimestamp(), c.getTimingLocationId()));
+        });
+        reads.sort(Comparator.comparing(ResultCalculator.Read::time));
+        backupReads.sort(Comparator.comparing(ResultCalculator.Read::time));
+        logger.trace("ResultsDAO.calculatorInput: {} has {} times and {} backup times", bib, reads.size(), backupReads.size());
+        
+        Map<Integer,Duration> overrides = new HashMap<>();
+        overridesFor(bib).stream().filter(o -> TimeOverrideType.OVERRIDE.equals(o.getOverrideType()))
+                .forEach(o -> overrides.put(o.getSplitId(), o.getRelative() ? o.getTimestamp().negated() : o.getTimestamp()));
+        
+        Duration maxStart = race.raceMaxStartDuration();
+        if (maxStart == null || maxStart.isZero()) maxStart = wave.waveMaxStartProperty();
+        
+        return new ResultCalculator.Input(
+                bib, 
+                waveStartOffset(wave),
+                race.getWaves().stream().map(w -> waveStartOffset(w)).toList(),
+                maxStart,
+                race.getSplits().stream().map(sp -> new ResultCalculator.SplitPoint(
+                        sp.getID(), sp.getPosition(), sp.getTimingLocationID(), sp.splitMinTimeDuration())).toList(),
+                reads, 
+                backupReads, 
+                overrides);
+    }
     
+    private static Duration waveStartOffset(Wave w) {
+        return Duration.between(LocalTime.MIDNIGHT, w.waveStartProperty());
+    }
     
     public void saveRaceReport(RaceReport rr){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(rr);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(rr));
     }
             
     public void removeRaceReport(RaceReport rr){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(rr);
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> s.delete(rr));
     }
     
     public void saveReportDestination(ReportDestination p) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(p);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(p));
         //Platform.runLater(() -> {
         if (!reportDestinationList.contains(p)) reportDestinationList.add(p);
         //});
@@ -987,17 +696,13 @@ public class ResultsDAO {
         
         reportDestinationListInitialized.setValue(TRUE);
 
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
         logger.debug("Runing the refreshReportDestinationList Query");
 
         try {  
-            list=s.createQuery("from ReportDestination").list();
+            list = HibernateUtil.fromTransaction(s -> s.createQuery("from ReportDestination", ReportDestination.class).list());
         } catch (Exception e) {
-            logger.debug("refreshReportDestinationList(): {}",e.getMessage(),e);
-            //e.printStackTrace();
+            logger.error("Unable to load the report destinations", e);
         } 
-        s.getTransaction().commit(); 
 
         logger.debug("Returning the refreshReportDestinationList list: " + list.size());
         reportDestinationList.addAll(list);   
@@ -1043,10 +748,7 @@ public class ResultsDAO {
 
     public void removeReportDestination(ReportDestination op) {
         
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(op);
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> s.delete(op));
         reportDestinationList.remove(op);
         op.shutdownTransport();
     }
@@ -1054,17 +756,11 @@ public class ResultsDAO {
     
     
     public void saveRaceReportOutputTarget(RaceOutputTarget t) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(t);
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(t));
     }
 
     public void removeRaceReportOutputTarget(RaceOutputTarget t) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(t);
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> s.delete(t));
     }
     
     
@@ -1077,295 +773,105 @@ public class ResultsDAO {
         processReports(rr.getRace(),rr);
     }
     
+    /**
+     * Turn the raw times into the official ones: chip and gun time, splits, 
+     * segments, cutoffs, penalties and bonuses. There must be a participant for the bib.
+     */
     public ProcessedResult processResult(Result res, Race race){
-        ProcessedResult pr = new ProcessedResult();
-        Integer splitSize = race.getSplits().size();
-                        
-        // Link in the participant
-        pr.setParticipant(participantDAO.getParticipantByBib(res.getBib()));
-        // Set the AG code (e.g. M30-34) (age and gender are set automagically)
-        pr.setAge(pr.getParticipant().getAge());
-        pr.setAGCode(race.getAgeGroups().ageToAGString(pr.getAge()));
-
-        // set the start and wave start times
-        Duration chipStartTime = res.getStartDuration();
-        Duration waveStartTime = res.getWaveStartDuration();
-
-        // Set the start duration
-        pr.setChipStartTime(chipStartTime);
-        pr.setWaveStartTime(waveStartTime);
-
-        // by definition, you cross the start line at zero seconds
-        pr.setSplit(1, Duration.ZERO);
-
-        //if(chipStartTime.equals(waveStartTime)) logger.debug("Chip == Wave Start for " + res.getBib());
-
-        // if they are DQ'ed then we don't care what their time is
-        if (pr.getParticipant().getDQ()) {
-            //results.add(pr);
-            return pr;
-        }
-
-
-        // Set the splits
-        Duration paused = Duration.ZERO;
-        Boolean missingSplit = false;
-        if(race.getSplits().size() > 2) {
-            for (int i = 2; i <  splitSize ; i++) {
-                logger.trace("Split: " + race.getSplits().get(i-1).getSplitName() + " Ignore? " + race.getSplits().get(i-1).getIgnoreTime() );
-                if (race.getSplits().get(i-1).getIgnoreTime() && !res.getSplitTime(i).isZero()) {
-                    if (i == 2) paused = res.getSplitTime(i).minus(chipStartTime);
-                    else if (!res.getSplitTime(i-1).isZero()) paused = paused.plus(res.getSplitTime(i).minus(res.getSplitTime(i-1)));
-                    logger.debug("Paused time for " + pr.getParticipant().getBib() + " " + paused + " from " + res.getSplitTime(i)+ " minus " + res.getSplitTime(i-1) );
-                }
-                if (! res.getSplitTime(i).isZero()) { 
-                    pr.setSplit(i,res.getSplitTime(i).minus(chipStartTime).minus(paused));
-                    pr.setSplitTOD(i, res.getSplitTime(i));
-                }
-
-                // Is this a mandatory split that we are missing?
-                if (race.getSplits().get(i-1).getMandatorySplit() && (pr.getSplit(i) == null || pr.getSplit(i).isZero())){
-                    // Mandatory split: Stop right here
-                    //results.add(pr);
-                    return pr;
-                }
-                // Check to see if we are over a cutoff for this split. 
-                if (! res.getSplitTime(i).isZero() && !Duration.ZERO.equals(race.getSplits().get(i-1).splitCutoffDuration())){
-                    if (race.getSplits().get(i-1).getSplitCutoffIsRelative()) {
-                        if (pr.getSplit(i).compareTo(race.getSplits().get(i-1).splitCutoffDuration()) > 0 ) {
-                            pr.oco = TRUE;
-                            pr.ocoSplit = race.getSplits().get(i-1).getID();
-                            pr.ocoTime = pr.getSplit(i);
-                            pr.ocoCutoffTime = race.getSplits().get(i-1).splitCutoffDuration();
-                            //results.add(pr);
-                            return pr;
-                        }
-                    } else {
-                        if (res.getSplitTime(i).compareTo(race.getSplits().get(i-1).splitCutoffDuration()) > 0 ) {
-                            pr.oco = TRUE;
-                            pr.ocoSplit = race.getSplits().get(i-1).getID();
-                            pr.ocoTime = res.getSplitTime(i);
-                            pr.ocoCutoffTime = race.getSplits().get(i-1).splitCutoffDuration();
-                            //results.add(pr);
-                            return pr;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Set the finish times unless they are a DNF
-        if(res.getFinishDuration() != null && ! res.getFinishDuration().isZero() && ! pr.getParticipant().getDNF()){
-            pr.setChipFinish(res.getFinishDuration().minus(chipStartTime).minus(paused));
-            pr.setGunFinish(res.getFinishDuration().minus(waveStartTime).minus(paused));
-            pr.setSplit(splitSize, pr.getChipFinish());
-            pr.setFinishTOD(res.finishTODProperty().getValue());
-        }
-
-        // look for any bonus or penalty times
-        Optional<List<TimeOverride>> overrides = timingDAO.getOverridesByBib(pr.getParticipant().getBib());
-        if (overrides.isPresent() && pr.getChipFinish() != null) {
-            overrides.get().forEach(o -> {
-                if (TimeOverrideType.PENALTY.equals(o.getOverrideType())){
-                    pr.penalty = true;
-                    pr.penaltyTime = Duration.ofNanos(o.getTimestampLong());
-                    pr.bonusPenaltyNote = o.getNote();
-                    pr.rawChipFinishTime=pr.getChipFinish();
-                    pr.rawGunFinishTime=pr.getGunFinish();
-                    pr.setChipFinish(pr.getChipFinish().plus(pr.penaltyTime));
-                    pr.setGunFinish(pr.getGunFinish().plus(pr.penaltyTime));
-                } else if (TimeOverrideType.BONUS.equals(o.getOverrideType())){
-                    pr.bonus = true;
-                    pr.bonusTime = Duration.ofNanos(o.getTimestampLong());
-                    pr.bonusPenaltyNote = o.getNote();
-                    pr.rawChipFinishTime=pr.getChipFinish();
-                    pr.rawGunFinishTime=pr.getGunFinish();
-                    pr.setChipFinish(pr.getChipFinish().minus(pr.bonusTime));
-                    pr.setGunFinish(pr.getGunFinish().minus(pr.bonusTime));
-                } 
-
-            });
-        }
-
-        // set the segment times unless they are a DNF
-        if (!pr.getParticipant().getDNF()) race.getSegments().forEach(seg -> {
-            logger.trace("Processing segment " + seg.getSegmentName());
-            if (pr.getSplit(seg.getEndSplitPosition()) != null && pr.getSplit(seg.getStartSplitPosition()) != null) {
-                pr.setSegmentTime(seg.getID(), pr.getSplit(seg.getEndSplitPosition()).minus(pr.getSplit(seg.getStartSplitPosition())));
-                logger.trace("Segment: Bib " + pr.getParticipant().getBib() + " Segment " + seg.getSegmentName() + " Time " + DurationFormatter.durationToString(pr.getSegmentTime(seg.getID())));
-            }
-        });
-        
-        pr.setCourseRecords(res.getCourseRecords());
-
+        Participant p = participantDAO.getParticipantByBib(res.getBib());
+        ProcessedResult pr = ResultScorer.score(res, race, p, overridesFor(res.getBib()));
+        pr.earlyStart = earlyStart(p, race);
         return pr;
     }
-    public void processReports(Race r, RaceReport rr){
-        
-        Task processRaceReports;
-        processRaceReports = new Task<Void>() {
-            
-            @Override
-            public Void call() {
-                try{
-                    List<ProcessedResult> results = new ArrayList();
-
-                    // get the current results list
-                    copyResults(r.getID()).forEach(res -> {
-                        
-                        // If there is no participant, then bail. 
-                        // TODO: Maybe add an option to create a participant on the fly, but
-                        // this could gete messy with all of the random RFID chips out there.
-                        // Either way, this would be handled on the timing tab, not here.
-                        if(participantDAO.getParticipantByBib(res.getBib()) == null) return;
-                        
-                        ProcessedResult pr = processResult(res,r);
-                        results.add(pr);
-                    });
-
-                    // sort it by finish, then last completed split
-                    results.sort(null); // ProcessedResult iplements the Comparable interface
-
-                    // calculate placement in Overall, Gender, AG
-                    Map<String,Integer> placementCounter = new HashMap();
-                    placementCounter.put("overall", 1);
-
-
-                    results.forEach(pr -> {
-                        pr.setOverall(placementCounter.get("overall"));
-                        placementCounter.put("overall", pr.getOverall()+1);
-                       
-                        placementCounter.putIfAbsent(pr.getSex(), 1);
-                        pr.setSexPlace(placementCounter.get(pr.getSex()));
-                        placementCounter.put(pr.getSex(), pr.getSexPlace()+1);
-
-                        placementCounter.putIfAbsent(pr.getSex()+pr.getAGCode(), 1);
-                        pr.setAGPlace(placementCounter.get(pr.getSex()+pr.getAGCode()));
-                        placementCounter.put(pr.getSex()+pr.getAGCode(),pr.getAGPlace()+1);
-                    });
-                    
-                    // now do the same for segments 
-                    r.getSegments().forEach(seg -> {
-                        results.sort((p1, p2) -> {
-                            return ObjectUtils.compare(p1.getSegmentTime(seg.getID()), p2.getSegmentTime(seg.getID()));
-                        });
-                        Map<String,Integer> segPlCounter = new HashMap();
-                        segPlCounter.put("overall", 1);
-
-                        
-                        results.forEach(pr -> {
-                            if (pr.getSegmentTime(seg.getID()) == null) return;
-                            logger.trace("Segment " + seg.getID() + " runner: " + pr.participant.fullNameProperty().get() + " time: " + DurationFormatter.durationToString(pr.getSegmentTime(seg.getID()),r.getStringAttribute("TimeDisplayFormat"),r.getStringAttribute("TimeRoundingMode")));
-                            logger.trace("  This: Overall: " + segPlCounter.get("overall") + " Sex: " + segPlCounter.get(pr.getSex()) );
-                            
-                            pr.setSegmentOverallPlace(seg.getID(),segPlCounter.get("overall"));
-                            segPlCounter.put("overall", segPlCounter.get("overall")+1);
-                            
-                            segPlCounter.putIfAbsent(pr.getSex(), 1);
-                            pr.setSegmentSexPlace(seg.getID(),segPlCounter.get(pr.getSex()));
-                            segPlCounter.put(pr.getSex(), segPlCounter.get(pr.getSex())+1);
-
-                            segPlCounter.putIfAbsent(pr.getSex()+pr.getAGCode(), 1);
-                            pr.setSegmentAGPlace(seg.getID(),segPlCounter.get(pr.getSex()+pr.getAGCode()));
-                            segPlCounter.put(pr.getSex()+pr.getAGCode(),segPlCounter.get(pr.getSex()+pr.getAGCode())+1);
-                            logger.trace("  Next: Overall: " + segPlCounter.get("overall") + " Sex: " + segPlCounter.get(pr.getSex()) );
-                        });
-                    });
-                    
-                    // now sort them again
-                    results.sort(null); 
-                    
-                    // Now deal with ties. Ugh.
-                    if (r.getBooleanAttribute("permitTies") != null && r.getBooleanAttribute("permitTies") && r.getStringAttribute("TimeDisplayFormat") != null) {
-                        String dispFormat = r.getStringAttribute("TimeDisplayFormat");
-                        String roundMode = r.getStringAttribute("TimeRoundingMode");
-                        
-                        logger.debug("Tie Processing: Display Format: " + dispFormat + " Rounding " + roundMode);
-                        
-                        // Overall ties
-                        StringProperty lastResult = new SimpleStringProperty(""); 
-                        placementCounter.clear();
-                        
-
-                        results.forEach(pr -> {
-                            if (pr.getChipFinish() == null) return;
-                            String currentResult = DurationFormatter.durationToString(pr.getChipFinish(),dispFormat,roundMode);
-                            
-                            if (currentResult.equals(lastResult.getValueSafe())) { // we have a tie
-                                logger.debug("We have tie at " + currentResult);
-                                pr.setOverall(placementCounter.get("overall"));
-                                
-                                placementCounter.putIfAbsent(pr.getSex(), pr.getSexPlace());
-                                pr.setSexPlace(placementCounter.get(pr.getSex()));
-                                
-                                placementCounter.putIfAbsent(pr.getSex()+pr.getAGCode(),pr.getAGPlace());
-                                pr.setAGPlace(placementCounter.get(pr.getSex()+pr.getAGCode()));
-                            } else {
-                                lastResult.set(currentResult);
-                                placementCounter.clear();
-                                placementCounter.put("overall", pr.getOverall());
-                                placementCounter.put(pr.getSex(), pr.getSexPlace());
-                                placementCounter.put(pr.getSex()+pr.getAGCode(),pr.getAGPlace());
-                            }
-
-                        });
-                        
-                        // segment ties
-                        r.getSegments().forEach(seg -> {
-                            lastResult.set("");
-                            results.sort((p1, p2) -> {
-                                return ObjectUtils.compare(p1.getSegmentTime(seg.getID()), p2.getSegmentTime(seg.getID()));
-                            });
-                            results.forEach(pr -> {
-                                if (pr.getSegmentTime(seg.getID()) == null) return;
-                                
-                                String currentResult = DurationFormatter.durationToString(pr.getSegmentTime(seg.getID()),dispFormat,roundMode);
-
-                                if (currentResult.equals(lastResult.getValueSafe())) { // we have a tie
-                                    logger.debug("We have a segment tie at " + currentResult + " for segID " + seg.getID());
-                                    pr.setSegmentOverallPlace(seg.getID(),placementCounter.get("overall"));
-
-                                    placementCounter.putIfAbsent(pr.getSex(), pr.getSegmentSexPlace(seg.getID()));
-                                    pr.setSegmentSexPlace(seg.getID(),placementCounter.get(pr.getSex()));
-
-                                    placementCounter.putIfAbsent(pr.getSex()+pr.getAGCode(),pr.getSegmentAGPlace(seg.getID()));
-                                    pr.setSegmentAGPlace(seg.getID(),placementCounter.get(pr.getSex()+pr.getAGCode()));
-                                } else {
-                                    lastResult.set(currentResult);
-                                    placementCounter.clear();
-                                    placementCounter.put("overall", pr.getSegmentOverallPlace(seg.getID()));
-                                    placementCounter.put(pr.getSex(), pr.getSegmentSexPlace(seg.getID()));
-                                    placementCounter.put(pr.getSex()+pr.getAGCode(),pr.getSegmentAGPlace(seg.getID()));
-                                }
-
-                            });
-                        });
-                        
-                        // now sort them again
-                        results.sort(null); 
-                    }
-                    
-                    
-                    // for each report, feed it the results list
-                    if (rr == null) {
-                        r.raceReportsProperty().forEach(rr ->{
-                            rr.processResultIfEnabled(results);
-                        }); 
-                    } else rr.processResultNow(results);
-                } catch (Exception ex){
-                    ex.printStackTrace();
-                }
-                return null;
-            }
-        };
-            Thread processNewResultThread = new Thread(processRaceReports);
-            processNewResultThread.setName("Thread-processRaceReports-" + r.getRaceName());
-            processNewResultThread.setDaemon(true);
-            processNewResultThread.setPriority(1);
-            processNewResultThread.start();
-        
+    
+    /**
+     * The official results of a race, in order and with their places. 
+     * Bibs that nobody is wearing are left out. 
+     */
+    public List<ProcessedResult> scoreRace(Race race){
+        List<ProcessedResult> results = new ArrayList<>();
+        copyResults(race.getID()).forEach(res -> {
+            // TODO: Maybe add an option to create a participant on the fly, but
+            // this could gete messy with all of the random RFID chips out there.
+            // Either way, this would be handled on the timing tab, not here.
+            if (participantDAO.getParticipantByBib(res.getBib()) == null) return;
+            results.add(processResult(res, race));
+        });
+        ResultScorer.rank(results, race);
+        return results;
     }
     
+    private static List<TimeOverride> overridesFor(String bib) {
+        return timingDAO.getOverridesByBib(bib).map(o -> List.copyOf(o)).orElse(List.of());
+    }
     
+    /**
+     * Run one report of a race, or all of the enabled ones if there is no report given. 
+     * 
+     * Every race has its own thread, so that two runs can't write to the same 
+     * file at the same time. Whatever is asked for while one is running is 
+     * done together in the next one. 
+     */
+    public void processReports(Race r, RaceReport rr){
+        synchronized (pendingReports) {
+            PendingReports waiting = pendingReports.get(r.getID());
+            if (waiting != null) {
+                waiting.add(rr);
+                return;
+            }
+            PendingReports next = new PendingReports();
+            next.add(rr);
+            pendingReports.put(r.getID(), next);
+            reportExecutors.computeIfAbsent(r.getID(), k -> newReportExecutor(r)).execute(() -> runReports(r));
+        }
+    }
     
+    private static class PendingReports {
+        private boolean allEnabled = false;
+        private final Set<RaceReport> reports = Collections.newSetFromMap(new IdentityHashMap<>());
+        
+        void add(RaceReport rr) {
+            if (rr == null) allEnabled = true;
+            else reports.add(rr);
+        }
+    }
+    
+    private void runReports(Race r) {
+        PendingReports wanted;
+        synchronized (pendingReports) {
+            wanted = pendingReports.remove(r.getID());
+        }
+        try {
+            List<ProcessedResult> results = scoreRace(r);
+            // for each report, feed it the results list
+            if (wanted.allEnabled) {
+                List.copyOf(r.raceReportsProperty()).stream().filter(rr -> !wanted.reports.contains(rr)).forEach(rr -> {
+                    runReport(r, () -> rr.processResultIfEnabled(results));
+                });
+            }
+            wanted.reports.forEach(rr -> runReport(r, () -> rr.processResultNow(results)));
+        } catch (Exception ex) {
+            logger.error("Unable to run the reports for {}", r.getRaceName(), ex);
+        }
+    }
+    
+    private static void runReport(Race r, Runnable report) {
+        try {
+            report.run();
+        } catch (Exception ex) {
+            // The others may still work
+            logger.error("Unable to run a report for {}", r.getRaceName(), ex);
+        }
+    }
+    
+    private static ExecutorService newReportExecutor(Race r) {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), task -> {
+            Thread t = new Thread(task, "Thread-processRaceReports-" + r.getRaceName());
+            t.setDaemon(true);
+            t.setPriority(1);
+            return t;
+        });
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
+    }
 }

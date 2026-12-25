@@ -1276,7 +1276,7 @@ public class PikaRFIDDirectReader implements TimingReader {
         
         // if it is before the event date, just return
         if (timestamp.isNegative()) {
-            String status = "Read Timestamp of " + timestamp + " is before the event date, ignoring";
+            String status = "Read Timestamp of " + timestamp + " is before the race date, ignoring";
             Platform.runLater(() -> {
                 lastReadLabel.textProperty().setValue(status);
             });

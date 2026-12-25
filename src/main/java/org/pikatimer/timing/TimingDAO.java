@@ -21,8 +21,10 @@ import org.pikatimer.util.FxBulk;
 import org.pikatimer.util.HibernateUtil;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
-import java.util.Iterator;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -31,17 +33,18 @@ import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Predicate;
+import java.util.stream.Collectors;
 import javafx.application.Platform;
 //import javafx.application.Platform;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.concurrent.Task;
 import org.hibernate.query.Query;
-import org.hibernate.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -64,6 +67,13 @@ public class TimingDAO {
 
     private static ObservableList<TimeOverride> overrideList;
     private  Map<String,List<TimeOverride>> overrideMap = new ConcurrentHashMap(); 
+    private final CountDownLatch overridesLoaded = new CountDownLatch(1);
+    private final CountDownLatch cookedTimesLoaded = new CountDownLatch(1);
+    
+    // What did not make it into the database so far. Guarded by the rawTimeLock 
+    // and the cookedTimeProcessorSemaphore. 
+    private List<RawTimeData> unsavedRawTimes = List.of();
+    private List<CookedTimeData> unsavedCookedTimes = List.of();
 
     // Held by whoever is persisting or replacing cooked times. Cooked times never 
     // leave the cookedTimeQueue unless this is held, so a bulk replace can 
@@ -85,11 +95,17 @@ public class TimingDAO {
     // map. A change swaps in a new list, so a reader on another thread always
     // has a stable list to work with. 
     public List<CookedTimeData> getCookedTimesByBib(String bib) {
+        // Half of the times would make for the wrong result 
+        getCookedTimes();
+        waitFor(cookedTimesLoaded);
         List<CookedTimeData> times = cookedTimeBibMap.get(bib);
         if (times != null) return times; 
         return new ArrayList();
     }
     
+    private static boolean containsSame(List<CookedTimeData> list, CookedTimeData c) {
+        return list.stream().anyMatch(o -> o == c);
+    }
     private void addToBibMap(CookedTimeData c) {
         cookedTimeBibMap.compute(c.getBib(), (bib, old) -> {
             List<CookedTimeData> updated = (old == null) ? new ArrayList() : new ArrayList(old);
@@ -177,8 +193,12 @@ public class TimingDAO {
             while (System.currentTimeMillis() < deadline) {
                 if (rawTimeQueue.isEmpty() && cookedTimeQueue.isEmpty()) {
                     // Wait out a batch that is in the middle of being written
-                    synchronized(rawTimeLock) { }
+                    // and give the ones that failed one more try
+                    synchronized(rawTimeLock) { 
+                        saveRawBatch(unsavedRawTimes);
+                    }
                     if (cookedTimeProcessorSemaphore.tryAcquire(Math.max(1, deadline - System.currentTimeMillis()), java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        saveCookedBatch(unsavedCookedTimes);
                         cookedTimeProcessorSemaphore.release();
                     }
                     if (rawTimeQueue.isEmpty() && cookedTimeQueue.isEmpty()) return;
@@ -189,6 +209,19 @@ public class TimingDAO {
         } catch (InterruptedException ex) {
             logger.warn("Interrupted!",ex);
         }
+    }
+    
+    // Only call this with the rawTimeLock
+    private void saveRawBatch(List<RawTimeData> times) {
+        // save() always hands out a new ID
+        unsavedRawTimes = HibernateUtil.saveBatch(times, (s, r) -> s.save(r), r -> true, r -> r.setID(null));
+        if (!unsavedRawTimes.isEmpty()) logger.error("{} raw times are not saved yet", unsavedRawTimes.size());
+    }
+    
+    // Only call this with the cookedTimeProcessorSemaphore
+    private void saveCookedBatch(List<CookedTimeData> times) {
+        unsavedCookedTimes = HibernateUtil.saveBatch(times, (s, c) -> s.saveOrUpdate(c), c -> c.getID() == null, c -> c.setID(null));
+        if (!unsavedCookedTimes.isEmpty()) logger.error("{} times are not saved yet", unsavedCookedTimes.size());
     }
     
     private synchronized void startRawTimeWriter() {
@@ -208,23 +241,8 @@ public class TimingDAO {
                         if (pending.isEmpty()) continue;
                         logger.debug("RawTimeWriter Thread: Saving: " + pending.size());
                         
-                        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-                        s.beginTransaction();
-                        try {
-                            int count = 0;
-                            for (RawTimeData r: pending) {
-                                s.save(r);
-                                if ( ++count % 100 == 0 ) {
-                                    //flush a batch of updates and release memory:
-                                    s.flush();
-                                    s.clear();
-                                }
-                            }
-                            s.getTransaction().commit();
-                        } catch (Exception e) {
-                            logger.error("RawTimeWriter Thread: Unable to save " + pending.size() + " raw times", e);
-                            try { s.getTransaction().rollback(); } catch (Exception e2) { logger.debug("Rollback failed", e2); }
-                        }
+                        pending.addAll(unsavedRawTimes);
+                        saveRawBatch(pending);
                     }
                 } catch (InterruptedException ex) {
                     logger.warn("Interrupted!",ex);
@@ -242,18 +260,11 @@ public class TimingDAO {
         synchronized(rawTimeLock) {
             rawTimeQueue.removeIf(r -> Objects.equals(r.getTimingLocationInputId(), tli.getID()));
             
-            Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-            s.beginTransaction();
+            unsavedRawTimes = unsavedRawTimes.stream().filter(r -> !Objects.equals(r.getTimingLocationInputId(), tli.getID())).toList();
             logger.debug("Deleting all raw times for " + tli.getLocationName());
-
-            try {  
-                s.createQuery("delete from RawTimeData where timingLocationInputId = :tli_id").setParameter("tli_id", tli.getID()).executeUpdate();
-            } catch (Exception e) {
-                logger.debug(e.getMessage());
-            } 
-            s.getTransaction().commit(); 
+            HibernateUtil.inTransaction(s -> 
+                s.createQuery("delete from RawTimeData where timingLocationInputId = :tli_id").setParameter("tli_id", tli.getID()).executeUpdate());
         }
-        
         tli.clearLocalReads();
         // Now go and clean up the cooked times too
         clearCookedTimes(tli); 
@@ -268,7 +279,7 @@ public class TimingDAO {
     
     
     
-    public ObservableList<CookedTimeData> getCookedTimes() {
+    public synchronized ObservableList<CookedTimeData> getCookedTimes() {
         
         // if the cooked time list is null, then let's create one,
         // fetch fetch existing datapoints from the DB,
@@ -283,22 +294,26 @@ public class TimingDAO {
             Task fetchCookedFromDB = new Task<Void>() {
                 
                 @Override public Void call() {
-                   logger.debug("Runing the getCookedTimes querry");
-                   final List<CookedTimeData> cookedTimes = HibernateUtil.loadReadOnly("from CookedTimeData");
-                    
-                    Platform.runLater(() -> {
-                        cookedTimeList.addAll(cookedTimes);
-                    });
-                    Map<String,List<CookedTimeData>> loaded = new java.util.HashMap();
-                    cookedTimes.stream().forEach(c -> {
-                        List<CookedTimeData> bibTimes = loaded.computeIfAbsent(c.getBib(), k -> new ArrayList());
-                        if (!c.ignoreTimeProperty().get()) bibTimes.add(c);
-                    });
-                    loaded.forEach((bib, times) -> cookedTimeBibMap.merge(bib, times, (a, b) -> {
-                        List<CookedTimeData> both = new ArrayList(a);
-                        both.addAll(b);
-                        return both;
-                    }));
+                    try {
+                        logger.debug("Runing the getCookedTimes querry");
+                        final List<CookedTimeData> cookedTimes = HibernateUtil.loadReadOnly("from CookedTimeData");
+
+                        Platform.runLater(() -> {
+                            cookedTimeList.addAll(cookedTimes);
+                        });
+                        Map<String,List<CookedTimeData>> loaded = new java.util.HashMap();
+                        cookedTimes.stream().filter(c -> c.getBib() != null).forEach(c -> {
+                            List<CookedTimeData> bibTimes = loaded.computeIfAbsent(c.getBib(), k -> new ArrayList());
+                            if (!c.ignoreTimeProperty().get()) bibTimes.add(c);
+                        });
+                        loaded.forEach((bib, times) -> cookedTimeBibMap.merge(bib, times, (a, b) -> {
+                            List<CookedTimeData> both = new ArrayList(a);
+                            both.addAll(b);
+                            return both;
+                        }));
+                    } finally {
+                        cookedTimesLoaded.countDown();
+                    }
                     
                     return null; 
                 }
@@ -325,30 +340,20 @@ public class TimingDAO {
                             
                             cookedTimeProcessorSemaphore.acquire();
                             locked = true;
-                            
                             cookedTimeQueue.drainTo(pending);
                             if (pending.isEmpty()) continue;
+                            
                             logger.debug("ProcessNewCooked Thread: Processing: " + pending.size());
-
-                            Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-                            s.beginTransaction();
-                            int count = 0;
-                            Iterator<CookedTimeData> addIterator = pending.iterator();
-                            while (addIterator.hasNext()) {
-                                CookedTimeData c = addIterator.next();
-                                if (c.getID() == null) newTimes.add(c);
-                                
-                                s.saveOrUpdate(c); 
-                                
-                                if ( ++count % 100 == 0 ) {
-                                    //flush a batch of updates and release memory:
-                                    s.flush();
-                                    s.clear();
-                                }
-
-                            }
-                            s.getTransaction().commit(); 
-
+                            
+                            // A time that we could not save still counts, so carry on 
+                            // with it and try to save it again along with the next batch. 
+                            Set<CookedTimeData> toSave = Collections.newSetFromMap(new IdentityHashMap<>());
+                            List<CookedTimeData> batch = new ArrayList<>();
+                            pending.forEach(c -> {if (toSave.add(c)) batch.add(c);});
+                            unsavedCookedTimes.forEach(c -> {if (toSave.add(c)) batch.add(c);});
+                            pending.stream().filter(c -> c.getID() == null && !containsSame(unsavedCookedTimes, c)).forEach(newTimes::add);
+                            saveCookedBatch(batch);
+                            
                             Platform.runLater(() -> {
                                 // A plain add is one cheap change. The timing table 
                                 // merges new times into its sorted view in the background. 
@@ -401,31 +406,26 @@ public class TimingDAO {
         Task clearTimes = new Task<Void>() {
                 
                 @Override public Void call() {
+                    boolean locked = false;
                     try {
                         cookedTimeProcessorSemaphore.acquire();
-                    
-                        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-                        s.beginTransaction();
+                        locked = true;
                         logger.debug("Deleting all cooked times");
-
-                        try {  
-                            s.createQuery("delete from CookedTimeData").executeUpdate();
-                        } catch (Exception e) {
-                            logger.debug(e.getMessage());
-                        } 
-                        s.getTransaction().commit(); 
-
+                        HibernateUtil.inTransaction(s -> s.createQuery("delete from CookedTimeData").executeUpdate());
+                        unsavedCookedTimes = List.of();
+                        
                         // Now go and clean up the cooked times observable list
                         Platform.runLater(() -> {
                             cookedTimeList.clear();
                         });
-
                         cookedTimeBibMap.clear();
                     } catch (InterruptedException ex) {
                         logger.warn("Interrupted!",ex);
+                    } catch (Exception ex) {
+                        logger.error("Unable to delete the times", ex);
+                    } finally {
+                        if (locked) cookedTimeProcessorSemaphore.release();
                     }
-
-                    cookedTimeProcessorSemaphore.release();
                     resultsDAO.reprocessAllResults();
                     return null;
                 }
@@ -459,22 +459,16 @@ public class TimingDAO {
             
             // Anything still waiting to be saved for this input is no longer wanted
             cookedTimeQueue.removeIf(fromThisInput);
+            unsavedCookedTimes = unsavedCookedTimes.stream().filter(fromThisInput.negate()).toList();
+            
+            logger.debug("Deleting all cooked times for " + tli.getLocationName());
+            HibernateUtil.inTransaction(s -> 
+                s.createQuery("delete from CookedTimeData where timingLocationInputId = :tli_id").setParameter("tli_id", tliID).executeUpdate());
+            logger.debug("Done deleting all cooked times for " + tli.getLocationName());
             
             // Ignored times are not in the map and do not feed into a result, so 
             // the bibs that come back are the only ones that need to be recalculated. 
             Set<String> bibs = removeFromBibMap(fromThisInput);
-
-            Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-            s.beginTransaction();
-            logger.debug("Deleting all cooked times for " + tli.getLocationName());
-
-            try {  
-                s.createQuery("delete from CookedTimeData where timingLocationInputId = :tli_id").setParameter("tli_id", tliID).executeUpdate();
-            } catch (Exception e) {
-                logger.debug(e.getMessage());
-            } 
-            s.getTransaction().commit(); 
-            logger.debug("Done deleting all cooked times for " + tli.getLocationName());
             
             // The observable list is only safe to walk on the JavaFX thread
             Platform.runLater(() -> {
@@ -484,6 +478,8 @@ public class TimingDAO {
             resultsQueue.addAll(bibs);
         } catch (InterruptedException ex) {
             logger.warn("Interrupted!",ex);
+        } catch (RuntimeException ex) {
+            logger.error("Unable to delete the times for {}", tli.getLocationName(), ex);
         } finally {
             if (locked) cookedTimeProcessorSemaphore.release();
             bulkOperations.decrementAndGet();
@@ -527,6 +523,7 @@ public class TimingDAO {
                 
                 // Pending saves for these inputs are about to be redone from the raw reads
                 cookedTimeQueue.removeIf(fromTheseInputs);
+                unsavedCookedTimes = unsavedCookedTimes.stream().filter(fromTheseInputs.negate()).toList();
                 
                 final List<CookedTimeData> newTimes = new ArrayList();
                 for (TimingLocationInput tli: inputList) {
@@ -535,23 +532,13 @@ public class TimingDAO {
                     newTimes.addAll(cooked);
                 }
                 
-                Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-                s.beginTransaction();
                 try {
-                    s.createQuery("delete from CookedTimeData where timingLocationInputId in (:tli_ids)").setParameterList("tli_ids", inputIDs).executeUpdate();
-                    int count = 0;
-                    for (CookedTimeData c: newTimes) {
-                        s.save(c);
-                        if ( ++count % 100 == 0 ) {
-                            //flush a batch of updates and release memory:
-                            s.flush();
-                            s.clear();
-                        }
-                    }
-                    s.getTransaction().commit(); 
+                    HibernateUtil.inTransaction(s -> {
+                        s.createQuery("delete from CookedTimeData where timingLocationInputId in (:tli_ids)").setParameterList("tli_ids", inputIDs).executeUpdate();
+                        HibernateUtil.forEach(s, newTimes, s::save);
+                    });
                 } catch (Exception e) {
                     logger.error("TimingDAO::reprocessReads: Unable to save the reprocessed times", e);
-                    try { s.getTransaction().rollback(); } catch (Exception e2) { logger.debug("Rollback failed", e2); }
                     return; // leave what we have in memory alone
                 }
                 
@@ -632,10 +619,7 @@ public class TimingDAO {
     }
     
     public void addTimingLocation(TimingLocation tl) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.save(tl);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.save(tl));
         //Platform.runLater(() -> {
             timingLocationList.add(tl);
         //});
@@ -646,18 +630,16 @@ public class TimingDAO {
             
             blockingClearAll();
             
-            Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-            s.beginTransaction();
-            // sql to set the name and date
-            Query query = s.createNativeQuery("INSERT into TIMING_LOCATION (TIMING_LOCATION_ID, TIMING_LOCATION_NAME) values (:id, :name)");
-            query.setParameter("id", 1);
-            query.setParameter("name", "Start");
-            query.executeUpdate();
-            query.setParameter("id", 2);
-            query.setParameter("name", "Finish");
-            query.executeUpdate();            
-            s.getTransaction().commit();
-            
+            HibernateUtil.inTransaction(s -> {
+                // sql to set the name and date
+                Query query = s.createNativeQuery("INSERT into TIMING_LOCATION (TIMING_LOCATION_ID, TIMING_LOCATION_NAME) values (:id, :name)");
+                query.setParameter("id", 1);
+                query.setParameter("name", "Start");
+                query.executeUpdate();
+                query.setParameter("id", 2);
+                query.setParameter("name", "Finish");
+                query.executeUpdate();            
+            });
             // Thread.dumpStack(); // who called this?
             refreshTimingLocationList();
         }
@@ -667,18 +649,13 @@ public class TimingDAO {
         List<TimingLocation> list = new ArrayList<>();
         
 
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
         logger.debug("Runing the refreshTimingLocationList Query");
         
         try {  
-            list=s.createQuery("from TimingLocation order by id").list();
+            list = HibernateUtil.fromTransaction(s -> s.createQuery("from TimingLocation order by id", TimingLocation.class).list());
         } catch (Exception e) {
-            logger.debug(e.getMessage(),e);
-            
+            logger.error("Unable to load the timing locations", e);
         } 
-        s.getTransaction().commit(); 
-        
         logger.debug("Returning the refreshTimingLocationList list");
         if(!timingLocationList.isEmpty())
             timingLocationList.clear();
@@ -724,10 +701,7 @@ public class TimingDAO {
             }
         });
         clearRawTimes(tl);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(tl);
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> s.delete(tl));
         timingLocationList.remove(tl);
     }      
     
@@ -804,24 +778,7 @@ public class TimingDAO {
         blockingRemoveTimingLocations(timingLocationList);
     }
     public void blockingRemoveTimingLocations(ObservableList<TimingLocation> removeList) {
-        int max = removeList.size();
-        int i=1;
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        int count = 0;
-        Iterator<TimingLocation> deleteMeIterator = removeList.iterator();
-        while (deleteMeIterator.hasNext()) {
-            TimingLocation p = deleteMeIterator.next();
-            
-            s.delete(p); 
-            if ( ++count % 20 == 0 ) {
-                //flush a batch of updates and release memory:
-                s.flush();
-                s.clear();
-            }
-
-        }
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> HibernateUtil.forEach(s, removeList, s::delete));
 
         //Platform.runLater(() -> {
                 refreshTimingLocationList();
@@ -831,27 +788,17 @@ public class TimingDAO {
     }  
     
     public void updateTimingLocation(TimingLocation tl) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.update(tl);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.update(tl));
      } 
     
     public void addTimingLocationInput(TimingLocationInput t) {
         if (t.getTimingLocation() != null) t.getTimingLocation().addInput(t);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.save(t);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.save(t));
       
     }
     public void updateTimingLocationInput(TimingLocationInput t) {
         
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(t);
-        //s.update(t);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(t));
       
     }
     public void removeTimingLocationInput(TimingLocationInput t) {
@@ -868,10 +815,7 @@ public class TimingDAO {
         // unlink it from the timing location
         if (t.getTimingLocation() != null) t.getTimingLocation().removeInput(t);
         // get it out of the db
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(t);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.delete(t));
       
     }
     
@@ -904,23 +848,17 @@ public class TimingDAO {
     }
     
     public void saveBib2ChipMap(Bib2ChipMap b) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(b);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(b));
     }
     public void updateBib2ChipMap(Bib2ChipMap b) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.update(b);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.update(b));
     }
     
     
     
     
     
-    public ObservableList<TimeOverride> getOverrides() {
+    public synchronized ObservableList<TimeOverride> getOverrides() {
         
         // if the cooked time list is null, then let's create one,
         // fetch fetch existing datapoints from the DB,
@@ -932,17 +870,19 @@ public class TimingDAO {
             Task fetchOverrideFromDB = new Task<Void>() {
                 
                 @Override public Void call() {
-                   logger.debug("Runing the getOverrides querry");
-                   final List<TimeOverride> dbOverrides = HibernateUtil.loadReadOnly("from TimeOverride");
-                    
-                    Platform.runLater(() -> {
-                        overrideList.addAll(dbOverrides);
-                    });
-                    dbOverrides.stream().forEach(c -> {
-                        if (!overrideMap.containsKey(c.getBib())) overrideMap.put(c.getBib(), new ArrayList());
-                        overrideMap.get(c.getBib()).add(c);
-                    });
-                    
+                    try {
+                        logger.debug("Runing the getOverrides querry");
+                        final List<TimeOverride> dbOverrides = HibernateUtil.loadReadOnly("from TimeOverride");
+
+                        dbOverrides.forEach(c -> overridesOf(c.getBib()).add(c));
+                        Platform.runLater(() -> {
+                            overrideList.addAll(dbOverrides);
+                        });
+                    } catch (Exception e) {
+                        logger.error("Unable to load the overrides", e);
+                    } finally {
+                        overridesLoaded.countDown();
+                    }
                     return null; 
                 }
             }; 
@@ -956,46 +896,37 @@ public class TimingDAO {
         
     }
     
+    private List<TimeOverride> overridesOf(String bib) {
+        return overrideMap.computeIfAbsent(bib, k -> new CopyOnWriteArrayList<>());
+    }
+    
     public Optional<List<TimeOverride>> getOverridesByBib(String bib) {
-        if(overrideMap.containsKey(bib) && ! overrideMap.get(bib).isEmpty() ){
-            return Optional.of(overrideMap.get(bib));
-        } else return Optional.empty();
-        
+        // Results that are calculated without the overrides would be wrong, so wait for them
+        waitForOverrides();
+        List<TimeOverride> overrides = overrideMap.get(bib);
+        return overrides == null || overrides.isEmpty() ? Optional.empty() : Optional.of(overrides);
     }
     
     public void saveOverride(TimeOverride o) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(o);
-        s.getTransaction().commit();
-        
         // Just in case.... This will make sure we initialized the overrideList
         getOverrides();
         
-        
-        
-        if (!overrideMap.containsKey(o.getBib())) overrideMap.put(o.getBib(), new ArrayList()); 
-        
-        
-        // If this is an edit, don't add it again
-        if (!overrideMap.get(o.getBib()).contains(o)) {
-            // if this is an overwrite, remove the old one first
-            try {
-                TimeOverride old = overrideMap.get(o.getBib()).stream().filter(e -> e.getSplitId().equals(o.getSplitId())).findFirst().get();
-                deleteOverride(old);
-            }
-            catch (Exception e) {
-
-            }
-            overrideMap.get(o.getBib()).add(o);
-        }
-        
-        if (!overrideList.contains(o)) Platform.runLater(() -> {
-             overrideList.add(o);
+        // If this replaces an existing one, then the old one has to go
+        List<TimeOverride> overrides = overridesOf(o.getBib());
+        List<TimeOverride> replaced = overrides.stream().filter(o::replaces).toList();
+        HibernateUtil.inTransaction(s -> {
+            replaced.forEach(s::delete);
+            s.saveOrUpdate(o);
         });
         
-        // Check to see if this one replaces another
+        overrides.removeAll(replaced);
+        // If this is an edit, don't add it again
+        if (!overrides.contains(o)) overrides.add(o);
         
+        Platform.runLater(() -> {
+            overrideList.removeAll(replaced);
+            if (!overrideList.contains(o)) overrideList.add(o);
+        });
         
         resultsQueue.add(o.getBib());
     }
@@ -1005,34 +936,101 @@ public class TimingDAO {
     }
     
     public void deleteOverride(TimeOverride o) {
+        deleteOverrides(List.of(o));
+    }
+    
+    public void deleteOverrides(Collection<TimeOverride> overrides) {
+        if (overrides.isEmpty()) return;
         // Just in case.... This will make sure we initialized the overrideList
         getOverrides();
         
+        List<TimeOverride> doomed = new ArrayList<>(overrides);
+        HibernateUtil.inTransaction(s -> doomed.forEach(s::delete));
+        doomed.forEach(o -> overridesOf(o.getBib()).remove(o));
         Platform.runLater(() -> {
-            overrideList.remove(o);
+            overrideList.removeAll(doomed);
         });
-        overrideMap.get(o.getBib()).remove(o);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(o);
-        s.getTransaction().commit();
-        resultsQueue.add(o.getBib());
+        doomed.forEach(o -> resultsQueue.add(o.getBib()));
+    }
+    
+    /** The overrides for any of these splits */
+    public List<TimeOverride> getOverridesBySplits(Collection<Split> splits) {
+        waitForOverrides();
+        Set<Integer> ids = splits.stream().map(Split::getID).collect(Collectors.toSet());
+        return overrideMap.values().stream().flatMap(List::stream).filter(o -> ids.contains(o.getSplitId())).toList();
+    }
+    
+    /** 
+     * Hand the overrides over to a new bib, all at once so that two runners can swap theirs
+     * @param bibs old bib to new bib
+     */
+    public void moveOverrides(Map<String,String> bibs) {
+        Map<TimeOverride,String> moves = new LinkedHashMap<>();
+        bibs.forEach((from, to) -> getOverridesByBib(from).ifPresent(l -> l.forEach(o -> moves.put(o, to))));
+        if (moves.isEmpty()) return;
+        
+        Map<TimeOverride,String> before = new LinkedHashMap<>();
+        moves.keySet().forEach(o -> before.put(o, o.getBib()));
+        moves.forEach((o, bib) -> o.setBib(bib));
+        // The new bib may have had some of its own 
+        List<TimeOverride> replaced = bibs.values().stream().distinct().flatMap(bib -> overridesOf(bib).stream())
+                .filter(o -> !moves.containsKey(o) && moves.keySet().stream().anyMatch(m -> m.replaces(o))).toList();
+        try {
+            HibernateUtil.inTransaction(s -> {
+                replaced.forEach(s::delete);
+                moves.keySet().forEach(s::update);
+            });
+        } catch (RuntimeException e) {
+            before.forEach((o, bib) -> o.setBib(bib));
+            throw e;
+        }
+        before.forEach((o, bib) -> overridesOf(bib).remove(o));
+        replaced.forEach(o -> overridesOf(o.getBib()).remove(o));
+        moves.forEach((o, bib) -> overridesOf(bib).add(o));
+        
+        Platform.runLater(() -> {
+            // Show them under their new bib 
+            List<TimeOverride> all = new ArrayList<>(overrideList);
+            all.removeAll(replaced);
+            overrideList.setAll(all);
+        });
+        before.values().forEach(resultsQueue::add);
+        resultsQueue.addAll(moves.values());
     }
     
     public void clearAllOverrides(){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
         logger.debug("Deleting all overrides...");
-        overrideList.forEach(o -> resultsQueue.add(o.getBib()));
-        try {  
-            s.createQuery("delete from TimeOverride").executeUpdate();
-            Platform.runLater(() -> {
-                overrideList.clear();
-            });
-            overrideMap = new ConcurrentHashMap();
-        } catch (Exception e) {
-            logger.debug(e.getMessage());
-        } 
-        s.getTransaction().commit();
+        waitForOverrides();
+        HibernateUtil.inTransaction(s -> s.createQuery("delete from TimeOverride").executeUpdate());
+        
+        Set<String> bibs = new HashSet<>(overrideMap.keySet());
+        overrideMap.clear();
+        Platform.runLater(() -> {
+            overrideList.clear();
+        });
+        resultsQueue.addAll(bibs);
+    }
+    
+    /** Every bib that we have a time or an override for */
+    public Set<String> getAllBibs() {
+        getCookedTimes();
+        waitFor(cookedTimesLoaded);
+        waitForOverrides();
+        Set<String> bibs = new HashSet<>(cookedTimeBibMap.keySet());
+        bibs.addAll(overrideMap.keySet());
+        return bibs;
+    }
+    
+    private void waitForOverrides() {
+        getOverrides();
+        waitFor(overridesLoaded);
+    }
+    
+    private static void waitFor(CountDownLatch latch) {
+        try {
+            latch.await();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
     }
 }

@@ -187,6 +187,8 @@ public class FXMLTimingController {
     private BackgroundSortedFilteredList<CookedTimeData> timeView;
     private ObservableList<TimingLocation> timingLocationList;
     private TimingLocation selectedTimingLocation;
+    private TimingLocation renamedLocation;
+    private String nameBeforeEdit = "";
     private RaceDAO raceDAO;
     private TimingDAO timingDAO; 
     private ParticipantDAO participantDAO;
@@ -236,10 +238,9 @@ public class FXMLTimingController {
             logger.debug("setOnEditCommit " + t.getIndex());
             if(t.getIndex() < t.getSource().getItems().size()) {
                 TimingLocation tl = t.getSource().getItems().get(t.getIndex()); 
-                if (t.getNewValue().toString().isEmpty()) {
-                    //timingLocationDAO.removeTimingLocation(tl);
-                    //tl.setLocationName("New Timing Location");
-                    timingDAO.removeTimingLocation(tl);
+                if (t.getNewValue().toString().isBlank()) {
+                    // Keep the old name. It takes the Remove button to get rid of one. 
+                    timingLocListView.refresh();
                 } else {
                     tl.setLocationName(t.getNewValue().toString());
                     timingDAO.updateTimingLocation(tl);
@@ -253,15 +254,6 @@ public class FXMLTimingController {
 
         timingLocListView.setOnEditCancel((ListView.EditEvent<TimingLocation> t) ->{
             logger.debug("setOnEditCancel " + t.getIndex());
-            if (t.getIndex() >= 0 && t.getIndex() < t.getSource().getItems().size()) {
-                TimingLocation tl = t.getSource().getItems().get(t.getIndex());
-                if (tl.getLocationName().isEmpty()) {
-                    //tl.setLocationName("New Timing Location");
-                    timingDAO.removeTimingLocation(tl);
-                }
-            } else {
-                logger.debug("Timing setOnEditCancel event out of index: " + t.getIndex());
-            }
             timingLocAddButton.requestFocus();
             //timingLocAddButton.setDefaultButton(true);
         });
@@ -446,7 +438,7 @@ public class FXMLTimingController {
                     assignToRaceComboBox.getSelectionModel().clearSelection();
                 } else {
                     assignToRaceToggleSwitch.setSelected(true);
-                    assignToRaceComboBox.getSelectionModel().select(selectedTimingLocation.autoAssignRaceProperty().getValue());
+                    assignToRaceComboBox.getSelectionModel().select(selectedTimingLocation.autoAssignRace());
                 }
                 
                 if (selectedTimingLocation.getIsAnnouncer()) announcerToggleSwitch.setSelected(true);
@@ -476,16 +468,18 @@ public class FXMLTimingController {
        
         
         timingLocationNameTextField.focusedProperty().addListener((ObservableValue<? extends Boolean> arg0, Boolean oldPropertyValue, Boolean newPropertyValue) -> {
-            if (!newPropertyValue) {
-            logger.debug("timingLocationNameTextField out focus");
-
-                if ( timingLocationNameTextField.getText().isEmpty() ) {
-                    timingLocationNameTextField.textProperty().setValue("Unnamed");
-                    timingDAO.updateTimingLocation(timingLocListView.getSelectionModel().getSelectedItems().get(0));
-                }
+            // The text field is bound to the location, so remember what it was called 
+            if (newPropertyValue) {
+                renamedLocation = selectedTimingLocation;
+                nameBeforeEdit = selectedTimingLocation == null ? "" : selectedTimingLocation.getLocationName();
+            } else if (renamedLocation != null) {
+                logger.debug("timingLocationNameTextField out focus");
+                TimingLocation tl = renamedLocation;
+                renamedLocation = null;
+                if (!timingLocationList.contains(tl)) return; // removed
                 
-                timingDAO.updateTimingLocation(timingLocListView.getSelectionModel().getSelectedItems().get(0));
-                
+                if (tl.getLocationName().isBlank()) tl.setLocationName(nameBeforeEdit);
+                if (!tl.getLocationName().equals(nameBeforeEdit)) timingDAO.updateTimingLocation(tl);
             }
         });
         
@@ -583,18 +577,17 @@ public class FXMLTimingController {
             }
         });
         assignToRaceComboBox.setItems(RaceDAO.getInstance().listRaces());
-        assignToRaceComboBox.focusedProperty().addListener((ObservableValue<? extends Boolean> arg0, Boolean oldPropertyValue, Boolean newPropertyValue) -> {
-            if (!newPropertyValue) {
-                TimingLocation tl = timingLocListView.getSelectionModel().getSelectedItems().get(0);
-                Race race = assignToRaceComboBox.getSelectionModel().getSelectedItem();
-                if (tl != null && race != null) {
-                    if (!tl.getAutoAssignRaceID().equals(race.getID())) {
-                        logger.debug("Everybody at " + tl.getLocationName() + " now assigned to race " + race.getRaceName());
-                        tl.setAutoAssignRaceID(race.getID());
-                        timingDAO.updateTimingLocation(tl);
-                        selectedTimingLocation.reprocessReads();
-                    }
-                }
+        assignToRaceComboBox.setOnAction(a -> {
+            // The selection also moves when an event is removed from the list. Only listen to the user.
+            if (!assignToRaceComboBox.isShowing() && !assignToRaceComboBox.isFocused()) return;
+            
+            TimingLocation tl = timingLocListView.getSelectionModel().getSelectedItem();
+            Race race = assignToRaceComboBox.getValue();
+            if (tl != null && race != null && !tl.getAutoAssignRaceID().equals(race.getID())) {
+                logger.debug("Everybody at " + tl.getLocationName() + " now assigned to race " + race.getRaceName());
+                tl.setAutoAssignRaceID(race.getID());
+                timingDAO.updateTimingLocation(tl);
+                tl.reprocessReads();
             }
         });
 
@@ -631,6 +624,8 @@ public class FXMLTimingController {
         // Override table
         overrideListView.setPlaceholder(new Label("No overrides have been entered yet"));
         overrideListView.setItems(timingDAO.getOverrides());
+        // The names of the runners come and go with them
+        participantDAO.listParticipants().addListener((ListChangeListener.Change<? extends Participant> c) -> overrideListView.refresh());
         overrideListView.setCellFactory(param -> new ListCell<TimeOverride>() {
             Label locationLabel = new Label("Location: ");
             Label bonusLabel = new Label("Bonus: ");
@@ -647,6 +642,8 @@ public class FXMLTimingController {
             @Override
             protected void updateItem(TimeOverride to, boolean empty) {
                 super.updateItem(to, empty);
+                fullName.textProperty().unbind();
+                split.textProperty().unbind();
                 
                 if (empty || to == null || to.getBib() == null) {
                     setText(null);
@@ -654,16 +651,20 @@ public class FXMLTimingController {
                 } else {
                     
                     bib.setText("Bib: " + to.getBib());
-                    fullName.textProperty().bind(ParticipantDAO.getInstance().getParticipantByBib(to.getBib()).fullNameProperty());
+                    Participant p = participantDAO.getParticipantByBib(to.getBib());
+                    if (p != null) fullName.textProperty().bind(p.fullNameProperty());
+                    else fullName.setText("Unknown bib");
                     nameHBox.setSpacing(5);
                     nameHBox.getChildren().setAll(bib,fullName);
                     nameHBox.setStyle("-fx-font-size: 14px;");
                     
                     if (null == to.getOverrideType()) {
-                        
+                        timeHBox.getChildren().clear();
                     } else switch (to.getOverrideType()) {
                         case OVERRIDE:
-                            split.textProperty().bind(raceDAO.getSplitByID(to.getSplitId()).splitNameProperty());
+                            Split s = raceDAO.getSplitByID(to.getSplitId());
+                            if (s != null) split.textProperty().bind(s.splitNameProperty());
+                            else split.setText("Unknown split");
                             time.setText(DurationFormatter.durationToString(to.getTimestamp()));
                             timeHBox.getChildren().setAll(locationLabel,split,time);
                             break;
@@ -925,7 +926,6 @@ public class FXMLTimingController {
         BooleanProperty splitOK = new SimpleBooleanProperty(false);
         BooleanProperty allOK = new SimpleBooleanProperty(false);
        
-        allOK.bind(Bindings.and(bibOK, timeOK));
         // Create the custom dialog.
         Dialog<TimeOverride> dialog = new Dialog();
         if (o.getID() == null) {
@@ -964,6 +964,11 @@ public class FXMLTimingController {
         
         Label splitLabel = new Label("Split:");
         
+        // Only an override needs a split
+        splitOK.bind(typeComboBox.valueProperty().isNotNull()
+                .and(typeComboBox.valueProperty().isNotEqualTo(TimeOverrideType.OVERRIDE).or(splitComboBox.valueProperty().isNotNull())));
+        allOK.bind(bibOK.and(timeOK).and(splitOK));
+        
         typeComboBox.setItems(FXCollections.observableArrayList(TimeOverrideType.values()));
         
         
@@ -973,8 +978,8 @@ public class FXMLTimingController {
             if (p != null) {
                 participantLabel.setText(p.fullNameProperty().getValueSafe());
                 ObservableList<Split> splitList = FXCollections.observableArrayList();
-                p.wavesObservableList().forEach(w -> {
-                    splitList.addAll(w.getRace().getSplits());
+                p.wavesObservableList().stream().filter(Objects::nonNull).map(Wave::getRace).distinct().forEach(r -> {
+                    splitList.addAll(r.getSplits());
                 });
                 
                 if (p.wavesObservableList().size() > 1) splitComboBox.setConverter(
@@ -1203,7 +1208,7 @@ public class FXMLTimingController {
             Alert alert = new Alert(AlertType.ERROR);
             alert.setTitle("No Start Times...");
             alert.setHeaderText("No Start Times Found");
-            alert.setContentText("No Start times (typically a \"0\" chip) were\nfound at any of the start timing locations!\nTo manually enter start times, update\\nthe race or wave start value on the 'Event Details' tab.");
+            alert.setContentText("No Start times (typically a \"0\" chip) were\nfound at any of the start timing locations!\nTo manually enter start times, update\nthe event or wave start value on the 'Race Details' tab.");
 
             alert.showAndWait();
             return;
@@ -1261,7 +1266,7 @@ public class FXMLTimingController {
                 }
                 if(!startTimesByLocation.containsKey(tlID)) { // no start times
                     Label noStarts = new Label("No start times found at this location");
-                    Label noStarts2 = new Label("To manually enter start times, update\nthe race or wave start value on the 'Event Details' tab.");
+                    Label noStarts2 = new Label("To manually enter start times, update\nthe event or wave start value on the 'Race Details' tab.");
                     locationVBox.getChildren().add(noStarts);
                     locationVBox.getChildren().add(noStarts2);
                 } else {
@@ -1285,7 +1290,7 @@ public class FXMLTimingController {
                     waveTable.setEditable(true);
                     waveTable.columnResizePolicyProperty().setValue(CONSTRAINED_RESIZE_POLICY);
                     
-                    TableColumn<WaveStartTime,String> waveColumn = new TableColumn("Race/Wave");
+                    TableColumn<WaveStartTime,String> waveColumn = new TableColumn("Event/Wave");
                     waveColumn.setCellValueFactory(c -> c.getValue().wName);
                     waveColumn.setEditable(false);
                     
@@ -1378,7 +1383,7 @@ public class FXMLTimingController {
             
         });
         
-        Label manualAddLabel = new Label("To manuall adjust the start times,\ngo to the Event Details tab.");
+        Label manualAddLabel = new Label("To manually adjust the start times,\ngo to the 'Race Details' tab.");
          manualAddLabel.setFont(new Font(16));
         scrollVBox.getChildren().add(manualAddLabel);
     
@@ -1401,13 +1406,16 @@ public class FXMLTimingController {
         if (result.isPresent()) {
             // Walk the map
             List<WaveStartTime> results = result.get();
+            // An event may have more than one wave, so save them all first
+            Set<Race> changed = new HashSet<>();
             results.forEach(k -> {
-                if (k.update.get()) {
+                if (k.update.get() && k.newStartTime.get() != null) {
                     k.w.setWaveStart((LocalTime.MIDNIGHT.plus(k.newStartTime.get())).format(DateTimeFormatter.ISO_LOCAL_TIME));
-                    ResultsDAO.getInstance().reprocessWaveResults(k.w);
                     RaceDAO.getInstance().updateWave(k.w);
+                    changed.add(k.w.getRace());
                 }
             });
+            changed.forEach(ResultsDAO.getInstance()::reprocessRaceResults);
         }
     }
     

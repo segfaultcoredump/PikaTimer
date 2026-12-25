@@ -105,8 +105,8 @@ public class ParticipantImportWizard {
             Map.entry("countrycode", "country"),
             Map.entry("emailaddress", "email"), Map.entry("mail", "email"),
             Map.entry("notes", "note"), Map.entry("comment", "note"), Map.entry("comments", "note"),
-            Map.entry("event", "race"), Map.entry("eventname", "race"), Map.entry("racename", "race"),
-            Map.entry("distance", "race"), Map.entry("course", "race"),
+            Map.entry("race", "event"), Map.entry("eventname", "event"), Map.entry("racename", "event"),
+            Map.entry("distance", "event"), Map.entry("course", "event"),
             Map.entry("wavename", "wave"), Map.entry("startwave", "wave"), Map.entry("corral", "wave"));
 
     // Columns with these words are never matched on a partial name (e.g. "Age Group", "Emergency Contact Name")
@@ -123,8 +123,8 @@ public class ParticipantImportWizard {
     private final RadioButton replaceRadio = new RadioButton("Replace all existing participants");
     private final RadioButton addRadio = new RadioButton("Add to the existing participants");
     private final ComboBox<DuplicateHandling> duplicateCombo = new ComboBox<>();
-    private final RadioButton byBibRadio = new RadioButton("By bib ranges from the race setup");
-    private final RadioButton byColumnRadio = new RadioButton("From a Race and/or Wave column in the file");
+    private final RadioButton byBibRadio = new RadioButton("By bib ranges from the event setup");
+    private final RadioButton byColumnRadio = new RadioButton("From an Event and/or Wave column in the file");
     private final RadioButton fixedRadio = new RadioButton("Assign everyone to:");
     private final ComboBox<Wave> waveCombo = new ComboBox<>();
     private boolean existingParticipants;
@@ -225,7 +225,7 @@ public class ParticipantImportWizard {
                     addRadio, dupeRow, replaceRadio, replaceWarning);
         }
 
-        // Race / Wave assignment
+        // Event / Wave assignment
         List<Wave> waves = new ArrayList<>(RaceDAO.getInstance().listWaves());
         multipleWaves = waves.size() > 1;
         if (multipleWaves) {
@@ -250,7 +250,7 @@ public class ParticipantImportWizard {
             HBox fixedRow = new HBox(6, fixedRadio, waveCombo);
             fixedRow.setAlignment(Pos.CENTER_LEFT);
 
-            content.getChildren().addAll(new Separator(), section("Race / Wave assignment"),
+            content.getChildren().addAll(new Separator(), section("Event / Wave assignment"),
                     byBibRadio, byColumnRadio, fixedRow);
         }
 
@@ -541,6 +541,7 @@ public class ParticipantImportWizard {
         // a target name ("Participant First Name") or abbreviates one ("Zip").
         names.values().forEach(n -> {
             if (n.contains("sex")) n.add("gender");
+            if (n.contains("event")) n.add("race");
         });
         for (ColumnMapping r : rows) {
             if (!r.target.get().isIgnore()) continue;
@@ -578,13 +579,13 @@ public class ParticipantImportWizard {
         if (!counts.isEmpty()) {
             if (!keys.contains("bib")) {
                 warnings.add(settings.waveAssignment == WaveAssignment.BY_BIB
-                        ? "No Bib column: participants can't be assigned to a race by bib range."
+                        ? "No Bib column: participants can't be assigned to an event by bib range."
                         : "No Bib column: participants will be imported without bib numbers.");
             }
             if (!keys.contains("first") && !keys.contains("last")) warnings.add("No First or Last Name column.");
             if (settings.waveAssignment == WaveAssignment.BY_COLUMN
                     && !counts.containsKey(ImportTarget.RACE) && !counts.containsKey(ImportTarget.WAVE)) {
-                warnings.add("No Race or Wave column: participants won't be assigned to a race.");
+                warnings.add("No Event or Wave column: participants won't be assigned to an event.");
             }
         }
 
@@ -657,7 +658,7 @@ public class ParticipantImportWizard {
         if (s.bibsRenamed() > 0) lines.add(s.bibsRenamed() + (s.bibsRenamed() == 1 ? " bib was" : " bibs were")
                 + " already in use and now start with “" + ParticipantImportTask.DUPE_BIB_PREFIX.trim() + "”.");
         if (s.unassigned() > 0) lines.add(s.unassigned() + (s.unassigned() == 1 ? " participant is" : " participants are")
-                + " not assigned to a race.");
+                + " not assigned to an event.");
 
         Alert alert = new Alert(s.bibsRenamed() > 0 || s.unassigned() > 0 ? Alert.AlertType.WARNING : Alert.AlertType.INFORMATION);
         if (owner != null) alert.initOwner(owner);

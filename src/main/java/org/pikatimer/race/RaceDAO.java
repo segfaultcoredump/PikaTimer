@@ -16,12 +16,12 @@
  */
 package org.pikatimer.race;
 
+import org.pikatimer.results.LiveScores;
 import org.pikatimer.timing.Segment;
 import org.pikatimer.timing.Split;
 import org.pikatimer.util.HibernateUtil;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -30,7 +30,6 @@ import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleObjectProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
-import org.hibernate.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -68,10 +67,7 @@ public class RaceDAO {
     }
     
     public void addRace(Race r) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.save(r);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.save(r));
         raceList.add(r);
     }
     
@@ -79,10 +75,7 @@ public class RaceDAO {
     
     public void addSplit (Split w) {
         Race r = w.getRace();
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.save(w);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.save(w));
         r.addSplit(w);
         logger.trace("Adding Split id: " + w.getID() + "to" + w.getRace().getRaceName());
         updateSplitOrder(r);
@@ -90,23 +83,25 @@ public class RaceDAO {
     }
 
     
-    private void refreshRaceList() { 
+    void refreshRaceList() { 
         List<Race> list = new ArrayList<>();
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
         logger.debug("RacedAO.refreshRaceList() Starting the query");
         
         try {  
-            list=s.createQuery("from Race order by ID").list();
-            logger.debug("Race List size: " + list.size());
-            if (list != null) list.forEach(r -> {
-                AgeGroups ag = r.getAgeGroups();
-                if (ag != null) ag.getCustomIncrementsList();
+            list = HibernateUtil.fromTransaction(s -> {
+                List<Race> races = s.createQuery("from Race order by ID", Race.class).list();
+                races.forEach(r -> {
+                    AgeGroups ag = r.getAgeGroups();
+                    if (ag != null) ag.getCustomIncrementsList();
+                    // Loads the labels. The award reports need them even if nobody opened the Awards tab
+                    if (r.getSexGroups() != null) r.getSexGroups().sexCodeListProperty();
+                });
+                return races;
             });
+            logger.debug("Race List size: " + list.size());
         } catch (Exception e) {
-            logger.debug(e.getMessage());
+            logger.error("Unable to load the races", e);
         } 
-        s.getTransaction().commit(); 
         
         logger.trace("RaceDAO::refreshRaceList() Returning the list");
         if(!raceList.isEmpty())
@@ -125,38 +120,22 @@ public class RaceDAO {
     
     
     public void addWave(Wave w) {
+        HibernateUtil.inTransaction(s -> s.save(w));
         if (w.getRace() != null) w.getRace().addWave(w);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.save(w);
-        s.getTransaction().commit();
         logger.trace("Adding Wave id: " + w.getID() + "to" + w.getRace().getRaceName());
         waveList.add(w); 
         waveMap.put(w.getID(), w);
     }
     
     public void removeWave(Wave w) {
-        
+        HibernateUtil.inTransaction(s -> s.delete(w));
         w.getRace().removeWave(w); 
-        //refreshWaveList();         
-        logger.trace("removeWaves before: waveList.size()= " + waveList.size());
-        logger.trace("Wave: " + w.idProperty());
-        waveList.forEach(e -> {logger.debug("Possible: " + e.idProperty() + " " + e.equals(w));});
-        Boolean res = waveList.remove(w);
-        Wave remove = waveMap.remove(w.getID());
-        logger.trace("removeWaves after: waveList.size()= " + waveList.size() + " result: " + res);
-
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(w);
-        s.getTransaction().commit();
+        waveList.remove(w);
+        waveMap.remove(w.getID());
     }
     
     public void updateWave (Wave w) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.update(w);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.update(w));
                 //refreshWaveList(); 
 
     } 
@@ -204,28 +183,20 @@ public class RaceDAO {
     } 
     
     public void removeRace(Race r) {
+        HibernateUtil.inTransaction(s -> s.delete(r));
         raceList.remove(r);
         waveList.removeAll(r.getWaves());
         r.getWaves().forEach(w -> waveMap.remove(w.getID()));
         r.getSplits().forEach(sp -> splitMap.remove(sp.getID()));
-        
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(r);
-        s.getTransaction().commit(); 
-        
     }      
     
 
     
     public void removeSplit(Split w) {
+        HibernateUtil.inTransaction(s -> s.delete(w));
         splitMap.remove(w.getID());
         Race r = w.getRace(); 
         r.removeSplit(w);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(w);
-        s.getTransaction().commit();
         updateSplitOrder(r);
     }
  
@@ -234,22 +205,7 @@ public class RaceDAO {
         addRace(new Race()); 
     }
     public void removeRaces(ObservableList<Race> removeList) {
-
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        int count = 0;
-        Iterator<Race> deleteMeIterator = removeList.iterator();
-        while (deleteMeIterator.hasNext()) {
-            Race p = deleteMeIterator.next();
-            s.delete(p); 
-            if ( ++count % 20 == 0 ) {
-                //flush a batch of updates and release memory:
-                s.flush();
-                s.clear();
-            }
-
-        }
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> HibernateUtil.forEach(s, removeList, s::delete));
 
         //Platform.runLater(() -> {
                 refreshRaceList();
@@ -257,84 +213,48 @@ public class RaceDAO {
     }  
     
     public void updateRace(Race tl) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.update(tl);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.update(tl));
+        LiveScores.request(tl.getID());
      }
     
     public void updateAwardCategory(AwardCategory a){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.saveOrUpdate(a);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(a));
     }
     
     public void removeAwardCategory(AwardCategory a){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.delete(a);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.delete(a));
     }
 
     
     public void updateSplit (Split sp) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.update(sp);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.update(sp));
         updateSplitOrder(sp.getRace());
+        LiveScores.request(sp.getRace().getID());
      }
     
     public void updateSplitOrder(Race r) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
         r.splitsProperty().sort((a,b) -> a.getSplitDistance().compareTo(b.getSplitDistance()));
         r.splitsProperty().stream().forEach((item) -> {
             logger.trace(r.getRaceName() + " has " + item.getSplitName() + " at " + r.getSplits().indexOf(item));
             item.splitPositionProperty().set(r.splitsProperty().indexOf(item)+1);
-            s.update(item);
         });
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> r.splitsProperty().forEach(s::update));
     }
     
     public void updateSegment(Segment seg){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.saveOrUpdate(seg);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(seg));
     }
     public void removeSegment (Segment seg) {
-        
+        HibernateUtil.inTransaction(s -> s.delete(seg));
         Race r = seg.getRace(); 
         r.removeRaceSegment(seg);
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.delete(seg);
-        s.getTransaction().commit();
         updateSplitOrder(r);
     }
     
     public void upsertCourseRecord(CourseRecord cr){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction(); 
-        s.saveOrUpdate(cr);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(cr));
     }
     public void clearCourseRecords(Race race) {
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        int count = 0;
-        Iterator<CourseRecord> deleteMeIterator = race.getCourseRecords().iterator();
-        while (deleteMeIterator.hasNext()) {
-            CourseRecord p = deleteMeIterator.next();
-            s.delete(p); 
-            if ( ++count % 20 == 0 ) {
-                //flush a batch of updates and release memory:
-                s.flush();
-                s.clear();
-            }
-        }
-        s.getTransaction().commit(); 
+        HibernateUtil.inTransaction(s -> HibernateUtil.forEach(s, race.getCourseRecords(), s::delete));
     }
 }

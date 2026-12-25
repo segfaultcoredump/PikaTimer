@@ -76,6 +76,7 @@ public class Result {
     private Map<Integer,Long> splitMap = new HashMap();
     private final ObservableMap<Integer,ObjectProperty<Duration>> splitPropertyMap = FXCollections.observableHashMap();
     private final IntegerProperty revision = new SimpleIntegerProperty(1); 
+    private final ObjectProperty<Score> scoreProperty = new SimpleObjectProperty<>(Score.NONE);
     private List<CourseRecord> courseRecordList = new ArrayList();
     private Boolean pendingRecalc=false;
     
@@ -230,6 +231,11 @@ public class Result {
     }
     public ObjectProperty<Duration> finishTODProperty(){
         return finishTODProperty; 
+    }
+    
+    /** The official times and place, see LiveScores. Not stored. */
+    public ObjectProperty<Score> scoreProperty(){
+        return scoreProperty; 
     }
     
     @Transient

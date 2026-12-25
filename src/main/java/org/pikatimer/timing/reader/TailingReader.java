@@ -322,11 +322,11 @@ public abstract class TailingReader implements TimingReader{
                         });
                         s.close();
                     } catch (Exception ex){
-                        ex.printStackTrace();
+                        logger.warn("Unable to read {}", sourceFile, ex);
                     }
                     
                 } catch (Exception ex){
-                    ex.printStackTrace();
+                    logger.warn("Unable to read {}", sourceFile, ex);
                 }
                 reading.release();
                 return null;

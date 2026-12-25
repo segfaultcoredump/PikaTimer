@@ -862,7 +862,7 @@ public class PikaReaderDirectReader implements TimingReader {
                         alert.setTitle("Rewind");
                         alert.setHeaderText("Rewind of " + readerName + " complete");
                         String msg = "Processed " + counts[0] + " reads.\nReads that were already received are ignored.";
-                        if (counts[1] > 0) msg += "\n" + counts[1] + " reads were skipped (unreadable or before the event date).";
+                        if (counts[1] > 0) msg += "\n" + counts[1] + " reads were skipped (unreadable or before the race date).";
                         alert.setContentText(msg);
                         alert.show();
                     }

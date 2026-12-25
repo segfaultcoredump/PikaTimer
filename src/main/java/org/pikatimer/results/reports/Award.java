@@ -268,7 +268,7 @@ public class Award implements RaceReportType {
            report += StringUtils.rightPad(aw.participant.fullNameProperty().getValue(),fullNameLength.get()); // based on the longest name
             report += StringUtils.leftPad(aw.participant.getBib(),5); // 5R chars for the bib #
             report += StringUtils.leftPad(aw.participant.getAge().toString(),4); // 4R for the age
-            report += StringUtils.center(aw.participant.getSex(),5); // 4R for the sex
+            report += StringUtils.center(aw.participant.getAwardSex(),5); // 4R for the sex. The one the award is based on
             report += StringUtils.rightPad(aw.processedResult.getAGCode(),5); //6L for the AG Group
             report += " ";
             report += StringUtils.rightPad(aw.participant.getCity(),18); // 18L for the city

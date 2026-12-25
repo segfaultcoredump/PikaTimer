@@ -19,34 +19,28 @@ package org.pikatimer.event;
 import org.pikatimer.Pikatimer;
 import org.pikatimer.participant.ParticipantDAO;
 import org.pikatimer.race.AgeGroups;
-import org.pikatimer.race.AwardCategory;
-import org.pikatimer.race.CourseRecord;
 import org.pikatimer.race.FXMLRaceDetailsController;
 import org.pikatimer.race.Race;
 import org.pikatimer.race.RaceAwards;
+import org.pikatimer.race.RaceCopier;
 import org.pikatimer.race.RaceDAO;
 import org.pikatimer.race.SexCode;
 import org.pikatimer.race.SexGroups;
 import org.pikatimer.race.Wave;
-import org.pikatimer.results.RaceOutputTarget;
-import org.pikatimer.results.RaceReport;
 import org.pikatimer.results.ResultsDAO;
-import org.pikatimer.timing.Segment;
-import org.pikatimer.timing.Split;
+import org.pikatimer.timing.TimeOverride;
 import org.pikatimer.timing.TimingLocation;
 import org.pikatimer.timing.TimingDAO;
 import org.pikatimer.util.Unit;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 import javafx.application.Platform;
 import javafx.beans.binding.Bindings;
-import javafx.beans.property.BooleanProperty;
-import javafx.beans.property.SimpleBooleanProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
 import javafx.beans.value.ObservableValue;
@@ -170,10 +164,9 @@ public class FXMLEventController {
             logger.debug("setOnEditCommit " + t.getIndex());
             if (t.getIndex() < t.getSource().getItems().size()) {
                 TimingLocation tl = t.getSource().getItems().get(t.getIndex());                
-                if (t.getNewValue().toString().isEmpty()) {
-                    //timingLocationDAO.removeTimingLocation(tl);
-                    //tl.setLocationName("New Timing Location");
-                    timingLocationDAO.removeTimingLocation(tl);
+                if (t.getNewValue().toString().isBlank()) {
+                    // Keep the old name. It takes the Remove button to get rid of one. 
+                    timingLocListView.refresh();
                 } else {
                     tl.setLocationName(t.getNewValue().toString());
                     timingLocationDAO.updateTimingLocation(tl);
@@ -187,15 +180,6 @@ public class FXMLEventController {
         
         timingLocListView.setOnEditCancel((ListView.EditEvent<TimingLocation> t) -> {
             logger.debug("setOnEditCancel " + t.getIndex());
-            if (t.getIndex() >= 0 && t.getIndex() < t.getSource().getItems().size()) {
-                TimingLocation tl = t.getSource().getItems().get(t.getIndex());
-                if (tl.getLocationName().isEmpty()) {
-                    //tl.setLocationName("New Timing Location");
-                    timingLocationDAO.removeTimingLocation(tl);
-                }
-            } else {
-                logger.warn("Timing setOnEditCancel event out of index: " + t.getIndex());
-            }
             timingLocAddButton.requestFocus();
             timingLocAddButton.setDefaultButton(true);
         });
@@ -289,10 +273,17 @@ public class FXMLEventController {
     
     protected void setEventDate() {
         
+        if (eventDate.getValue() == null) { // blanked out
+            eventDate.setValue(event.getLocalEventDate());
+            return;
+        }
+        if (eventDate.getValue().equals(event.getLocalEventDate())) return;
+        
         event.setEventDate(eventDate.getValue());
         updateEvent();
 
-        // TODO: Recalc all participant ages if they have a birthdate set
+        // They may be a year older by then
+        ParticipantDAO.getInstance().updateAges(eventDate.getValue());
     }
 
 
@@ -350,9 +341,9 @@ public class FXMLEventController {
     public void resetRaces() {
         // prompt 
         Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
-        alert.setTitle("Confirm Resetting All Races");
+        alert.setTitle("Confirm Resetting All Events");
         alert.setContentText("This action cannot be undone.");
-        alert.setHeaderText("This will delete all configured races!");
+        alert.setHeaderText("This will delete all configured events!");
         //Label alertContent = new Label("This will reset the timing locations to default values.\nAll splits will be reassigned to one of the default locations.");
         //alertContent.setWrapText(true); 
         //alert.getDialogPane().setContent(alertContent);
@@ -402,16 +393,6 @@ public class FXMLEventController {
     }
 
     public void copyRace(){
-        // WARNING:  This is a huge anti-pattern. 
-        //
-        // In order to copy a race and the waves/splits/awards/results/etc, 
-        // we need to know a lot about the inner functioning and 
-        // structure of a race and every class that the race has in order to 
-        // be able to do the deep copy/clone. 
-        //
-        // I'm sure there is a "proper" way to do this, but at this point 
-        // I really don't think it is worth the brain damage. 
-        
         final Race sourceRace = raceTableView.getSelectionModel().getSelectedItem();
         
         if (sourceRace == null) {
@@ -435,124 +416,7 @@ public class FXMLEventController {
         
         
         
-        Race newRace = new Race();
-        logger.debug("copyRace called for {} -> {}",sourceRace.getRaceName(),result.get());
-        // copy basic details
-        newRace.setRaceName(result.get());
-        newRace.setRaceDistance(sourceRace.getRaceDistance());
-        newRace.setRaceDistanceUnits(sourceRace.getRaceDistanceUnits());
-        newRace.setBibStart(sourceRace.getBibStart());
-        newRace.setBibEnd(sourceRace.getBibEnd());
-        newRace.setRaceCutoff(sourceRace.getRaceCutoff());
-        newRace.setRaceMaxStart(sourceRace.getRaceMaxStart());
-        
-        // copy race attributes
-        Map<String,String> a = new HashMap();
-        a.putAll(sourceRace.getAttributes());
-        newRace.setAttributes(a);
-
-        // Save the race so we can add the waves, splits, and segments
-        raceDAO.addRace(newRace);
-        
-        // copy waves
-        sourceRace.getWaves().forEach(w -> {
-            Wave newWave = new Wave(newRace);
-            newWave.copy(w);
-            raceDAO.addWave(newWave);
-        });
-        
-        // copy sex groups
-        SexGroups newSG = new SexGroups();
-        newSG.clone(sourceRace.getSexGroups());
-        newRace.setSexGroups(newSG);
-        raceDAO.updateRace(newRace);
-        
-        
-        // copy AG settings 
-        AgeGroups newAG = new AgeGroups();
-        newAG.clone(sourceRace.getAgeGroups());
-        newRace.setAgeGroups(newAG);
-        raceDAO.updateRace(newRace);
-        
-        
-        // copy splits
-        Map<Split,Split> splitMap = new HashMap(); // used by segments below
-        sourceRace.getSplits().forEach(s -> {
-            Split newSplit = new Split(newRace);
-            newSplit.setSplitName(s.getSplitName());
-            newSplit.setSplitDistanceUnits(newRace.getRaceDistanceUnits());
-            newSplit.setSplitDistance(s.getSplitDistance());
-            newSplit.setTimingLocation(s.getTimingLocation());
-            newSplit.setPosition(s.getPosition()); 
-
-            raceDAO.addSplit(newSplit);
-            splitMap.put(s, newSplit);
-        });
-        
-        
-        // copy segments
-        Map<Segment,Segment> segmentMap = new HashMap();
-        sourceRace.getSegments().forEach(s -> {
-            Segment newSegment = new Segment();
-            newSegment.setRace(newRace);
-            newSegment.setSegmentName(s.getSegmentName());
-            newSegment.setStartSplit(splitMap.get(s.getStartSplit()));
-            newSegment.setEndSplit(splitMap.get(s.getEndSplit()));
-            raceDAO.updateSegment(s);
-            newRace.addRaceSegment(newSegment);
-        });
-        
-        // copy race awards
-        logger.debug("Copying Race Awards...");
-        RaceAwards newRA = new RaceAwards();
-        newRA.getAttributes().putAll(sourceRace.getAwards().getAttributes());
-        newRace.setAwards(newRA);
-        raceDAO.updateRace(newRace);
-        newRA.awardCategoriesProperty().clear();
-        
-        sourceRace.getAwards().getAwardCategories().forEach(oldAC -> {
-            logger.debug("Copying AwardCategory {}",oldAC.getName());
-            AwardCategory newAC = new AwardCategory();
-            newAC.clone(oldAC);
-            newAC.setRaceAward(newRA);
-            newRA.addAwardCategory(newAC);
-            raceDAO.updateAwardCategory(newAC);
-        });
-        logger.debug("New Race now has {} award categories.",newRace.getAwards().awardCategoriesProperty().size());
-        
-        // copy race reports
-        ResultsDAO resultsDAO = ResultsDAO.getInstance();
-        sourceRace.getRaceReports().forEach(rr -> {
-            RaceReport newRR = new RaceReport();
-            newRR.clone(rr);
-            newRace.addRaceReport(newRR);
-
-            resultsDAO.saveRaceReport(newRR);
-            
-            // now copy the targets
-            rr.getRaceOutputTargets().forEach(ot -> {
-                RaceOutputTarget newTarget = new RaceOutputTarget();
-                newTarget.setOutputDestination(ot.getOutputDestination());
-                String targetFilename = ot.getOutputFilename();
-                if (targetFilename.toLowerCase().contains(sourceRace.getRaceName().toLowerCase())) {
-                    newTarget.setOutputFilename(targetFilename.replaceAll("(?i)"+sourceRace.getRaceName(), newRace.getRaceName()));
-                } else {
-                    int i = targetFilename.lastIndexOf(".");
-                    String[] newFilename =  {targetFilename.substring(0, i), targetFilename.substring(i)};
-                    if (newFilename.length > 1){
-                        newTarget.setOutputFilename(newFilename[0] + "_" + newRace.getRaceName() + newFilename[1]);
-                    } else {
-                        newTarget.setOutputFilename(targetFilename + "_" + newRace.getRaceName());
-                    }
-                }
-
-                newRR.addRaceOutputTarget(newTarget);
-                resultsDAO.saveRaceReportOutputTarget(newTarget);
-            });
-            
-            
-        });
-             
+        Race newRace = RaceCopier.copy(sourceRace, result.get());
         
         logger.debug("Adding a new race. New Size =" + raceList.size() + " New Race Index=" + raceList.indexOf(newRace));
         Platform.runLater(() -> {
@@ -570,56 +434,53 @@ public class FXMLEventController {
         }
 
         // Do we have any runner's assigned?
-        BooleanProperty assignedRunners = new SimpleBooleanProperty(false);
-        BooleanProperty assignedTimingLoc = new SimpleBooleanProperty(false);
-        StringProperty assignedTimingLocations = new SimpleStringProperty();
+        Set<Integer> waves = r.getWaves().stream().map(Wave::getID).collect(Collectors.toSet());
+        long assignedRunners = ParticipantDAO.getInstance().listParticipants().stream()
+                .filter(p -> p.getWaveIDs().stream().anyMatch(waves::contains)).count();
         
-        ParticipantDAO.getInstance().listParticipants().forEach(x -> {
-            x.getWaveIDs().forEach(w -> {
-                if (RaceDAO.getInstance().getWaveByID(w).getRace().equals(r)) {
-                    assignedRunners.setValue(Boolean.TRUE);
-                    //logger.debug("Race " + RaceDAO.getInstance().getWaveByID(w).getRace().getRaceName() + " is in use by " + x.fullNameProperty().getValueSafe());
-                }
-            });
-        });
+        String assignedTimingLocations = TimingDAO.getInstance().listTimingLocations().stream()
+                .filter(l -> r.getID().equals(l.getAutoAssignRaceID()))
+                .map(TimingLocation::getLocationName).collect(Collectors.joining("\n"));
         
-        TimingDAO.getInstance().listTimingLocations().forEach(x -> {
-            if (x.getAutoAssignRaceID() >= 0) {
-                assignedTimingLoc.setValue(Boolean.TRUE);
-                if (assignedTimingLocations.isEmpty().get()) {
-                    assignedTimingLocations.setValue(x.getLocationName());
-                } else {
-                    assignedTimingLocations.setValue(assignedTimingLocations.getValue() + "\n" + x.getLocationName());
-                }
+        if (assignedRunners > 0 || !assignedTimingLocations.isEmpty()) {
+            List<String> reasons = new ArrayList<>();
+            if (assignedRunners > 0) {
+                reasons.add("This event currently has " + assignedRunners + " assigned runner" + (assignedRunners == 1 ? "" : "s") + ".\nPlease assign them to a different event before removing.");
             }
-        });
-        
-        if (assignedRunners.get() || assignedTimingLoc.get()) {
+            if (!assignedTimingLocations.isEmpty()) {
+                reasons.add("The following timing locations are set to\nauto-assign runners to this event:\n\n" + assignedTimingLocations);
+            }
+            
             Alert alert = new Alert(AlertType.INFORMATION);
-            alert.setTitle("Unable to Remove Race");
-            alert.setHeaderText("Unable to remove the selected race.");
-            if (assignedRunners.get()) {
-                alert.setContentText("This race currently has assigned runners.\nPlease assign them to a different race before removing.");
-            }
-            if (assignedTimingLoc.get()) {
-                alert.setContentText("The following timing locations are set to\nauto-assign runners to this race:\n\n" + assignedTimingLocations.getValueSafe());
-            }
+            alert.setTitle("Unable to Remove Event");
+            alert.setHeaderText("Unable to remove the " + r.getRaceName() + " event.");
+            alert.setContentText(String.join("\n\n", reasons));
             
             alert.showAndWait();
         } else {
             // prompt 
+            List<TimeOverride> overrides = TimingDAO.getInstance().getOverridesBySplits(r.getSplits());
             Alert alert = new Alert(Alert.AlertType.CONFIRMATION);
-            alert.setTitle("Confirm Race Removal");
-            alert.setContentText("This action cannot be undone!");
-            alert.setHeaderText("This will remove the " + raceTableView.getSelectionModel().getSelectedItem().getRaceName() + " event");
+            alert.setTitle("Confirm Event Removal");
+            alert.setContentText((overrides.isEmpty() ? "" : "The time overrides for its splits (" + overrides.size() + ") will be removed as well.\n") 
+                    + "This action cannot be undone!");
+            alert.setHeaderText("This will remove the " + r.getRaceName() + " event");
             //Label alertContent = new Label("This will reset the timing locations to default values.\nAll splits will be reassigned to one of the default locations.");
             //alertContent.setWrapText(true); 
             //alert.getDialogPane().setContent(alertContent);
 
             Optional<ButtonType> result = alert.showAndWait();
             if (result.get() == ButtonType.OK) {
-                raceDAO.removeRace(raceTableView.getSelectionModel().getSelectedItem());
-                raceTableView.getSelectionModel().select(raceList.indexOf(0));
+                ResultsDAO resultsDAO = ResultsDAO.getInstance();
+                Set<String> leftovers = resultsDAO.bibsWithResults(r);
+                
+                raceDAO.removeRace(r);
+                raceTableView.getSelectionModel().clearAndSelect(0);
+                
+                TimingDAO.getInstance().deleteOverrides(overrides);
+                // This drops the results they had in there 
+                resultsDAO.getResultsQueue().addAll(leftovers);
+                
                 addRaceButton.requestFocus();
                 addRaceButton.setDefaultButton(false);
             }

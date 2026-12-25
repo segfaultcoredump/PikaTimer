@@ -240,18 +240,11 @@ public class FXMLAwardDetailsController {
             SexCode tbd = sexCodeMapTableView.getSelectionModel().selectedItemProperty().get();
             
             // make sure there is nobody using it who is registered
-            BooleanProperty inUse = new SimpleBooleanProperty(false);
-            ParticipantDAO.getInstance().listParticipants().forEach(p -> {
-                p.getWaveIDs().forEach(w -> {
-                    if (p.getSex().equals(tbd.getCode()) && activeRace.getID().equals(raceDAO.getWaveByID(w).getRace().getID())) {
-                        // we have a conflict
-                        inUse.setValue(true);
-                    }
-                
-                });
-            
-            });
-            if (inUse.get()){
+            // either as their registered sex or the one for the awards
+            boolean inUse = ParticipantDAO.getInstance().listParticipants().stream()
+                .filter(p -> p.getSex().equals(tbd.getCode()) || p.getAwardSex().equals(tbd.getCode()))
+                .anyMatch(p -> p.wavesObservableList().stream().anyMatch(w -> w != null && activeRace.equals(w.getRace())));
+            if (inUse){
                 // Warning Dialog
                 Alert alert = new Alert(Alert.AlertType.WARNING);
                 alert.setTitle("Error");

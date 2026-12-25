@@ -22,12 +22,12 @@ import org.pikatimer.race.WaveAssignment;
 import org.pikatimer.results.ResultsDAO;
 import org.pikatimer.util.AlphanumericComparator;
 import org.pikatimer.util.HTTPServices;
+import java.time.LocalDate;
 import java.util.List; 
 import org.pikatimer.util.HibernateUtil;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
@@ -37,7 +37,6 @@ import javafx.beans.property.SimpleBooleanProperty;
 import javafx.collections.FXCollections;
 import javafx.collections.ObservableList;
 import javafx.concurrent.Task;
-import org.hibernate.Session;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -103,21 +102,15 @@ public class ParticipantDAO {
         
     }
     
-    public void addParticipant(List newParticipantList) {
-
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        int count = 0;
-        Iterator<Participant> addIterator = newParticipantList.iterator();
-        while (addIterator.hasNext()) {
-            Participant p = addIterator.next();
-            s.save(p); 
-            if ( ++count % 20 == 0 ) {
-                //flush a batch of updates and release memory:
-                s.flush();
-                s.clear();
-            }
-            //updateProgress(i++, max);
+    public void addParticipant(List<Participant> newParticipantList) {
+        // save() always hands out a new ID, so there is nothing to reset
+        List<Participant> failed = HibernateUtil.saveBatch(newParticipantList, (s, p) -> s.save(p), p -> true, p -> {});
+        if (!failed.isEmpty() && failed.size() == newParticipantList.size()) 
+            throw new IllegalStateException("Unable to save " + failed.size() + " participants");
+        
+        List<Participant> added = new ArrayList<>(newParticipantList);
+        added.removeAll(failed);
+        for (Participant p: added) {
             Participant2BibMap.put(p, p.getBib()); 
             Bib2ParticipantMap.put(p.getBib(),p); 
             ID2ParticipantMap.put(p.getID(),p);
@@ -126,11 +119,10 @@ public class ParticipantDAO {
             if (p.bibProperty().isEmpty().not().get()) HTTPServices.getInstance().publishEvent("PARTICIPANT", p.getJSONObject());
 
         }
-        s.getTransaction().commit(); 
 
         Platform.runLater(() -> {
             //refreshParticipantsList();
-            participantsList.addAll(newParticipantList); 
+            participantsList.addAll(added); 
         });
         
         
@@ -249,23 +241,13 @@ public class ParticipantDAO {
         // clone the list
         List<Participant> removeList = new ArrayList(rl);
               
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        int count = 0;
+        HibernateUtil.inTransaction(s -> HibernateUtil.forEach(s, removeList, s::delete));
         for (Participant p : removeList) {
             Participant2BibMap.remove(p);
-            Bib2ParticipantMap.remove(p.getBib());
+            Bib2ParticipantMap.remove(p.getBib(), p);
             ID2ParticipantMap.remove(p.getID());
             resultsDAO.getResultsQueue().add(p.getBib());
-            s.delete(p);
-            
-            if ( ++count % 50 == 0 ) {
-                //flush a batch of updates and release memory:
-                s.flush();
-                s.clear();
-            }
         }
-        s.getTransaction().commit(); 
         logger.debug("Done with database commit");
         
         if (Platform.isFxApplicationThread()) {
@@ -290,6 +272,15 @@ public class ParticipantDAO {
         }
     }  
     
+    /** The event was moved. Call this from the JavaFX thread. */
+    public void updateAges(LocalDate eventDate) {
+        List<Participant> changed = listParticipants().stream().filter(p -> p.updateAge(eventDate)).toList();
+        logger.info("{} participants have a different age on {}", changed.size(), eventDate);
+        if (changed.isEmpty()) return;
+        // This also recalculates their results 
+        new Thread(() -> updateParticipant(changed), "Thread-updateAges").start();
+    }
+    
     public void updateParticipant(Participant p){
         List<Participant> list = new ArrayList();
         list.add(p);
@@ -302,16 +293,22 @@ public class ParticipantDAO {
         }
         
         //Thread.ofVirtual().start(() -> {
+            RuntimeException failure = null;
             for(Participant p:pList) {
-                Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-                s.beginTransaction(); 
-                s.update(p);
-                s.getTransaction().commit();
+                try {
+                    HibernateUtil.inTransaction(s -> s.update(p));
+                } catch (RuntimeException e) {
+                    // The others still deserve to be saved
+                    logger.error("Unable to save participant {}", p.getBib(), e);
+                    failure = e;
+                    continue;
+                }
                 if ( ! p.getBib().equals(Participant2BibMap.get(p))) {
                     // bib number changed
                     logger.debug("bib Number Change... "); 
                     String oldBib = Participant2BibMap.get(p);
-                    Bib2ParticipantMap.remove(Participant2BibMap.get(p));
+                    // When two of them swap bibs then somebody else already has the old one
+                    Bib2ParticipantMap.remove(oldBib, p);
                     Bib2ParticipantMap.put(p.getBib(), p);
 
                     Participant2BibMap.replace(p,p.getBib()); 
@@ -323,6 +320,8 @@ public class ParticipantDAO {
 
                 if (p.bibProperty().isEmpty().not().get()) HTTPServices.getInstance().publishEvent("PARTICIPANT", p.getJSONObject());
             }
+            
+            if (failure != null) throw failure;
             
             // Push to RSU
             //RunSignUpDAO rsuDAO = RunSignUpDAO.getInstance();
@@ -358,20 +357,14 @@ public class ParticipantDAO {
     }
     
     public void saveCustomAttribute(CustomAttribute cr){
-        Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-        s.beginTransaction();
-        s.saveOrUpdate(cr);
-        s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(cr));
         if (!customAttributeList.contains(cr)) customAttributeList.add(cr);
     }
     public void deleteCustomAttribute(CustomAttribute cr){
         if (customAttributeList.contains(cr)) {
             customAttributeList.remove(cr);
         
-            Session s=HibernateUtil.getSessionFactory().getCurrentSession();
-            s.beginTransaction();
-            s.delete(cr);
-            s.getTransaction().commit();
+            HibernateUtil.inTransaction(s -> s.delete(cr));
         }
         
     }

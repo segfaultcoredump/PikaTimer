@@ -21,7 +21,6 @@ import org.pikatimer.util.DurationFormatter;
 import java.time.Duration;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
-import java.util.Objects;
 import javafx.beans.Observable;
 import javafx.beans.binding.StringBinding;
 import javafx.beans.property.IntegerProperty;
@@ -263,7 +262,7 @@ public class Wave {
             logger.debug("Null WaveDNBinding");
 
 
-            StringBinding waveDNBinding = new StringBinding() {
+            waveDNBinding = new StringBinding() {
                     {
                         super.bind(race.wavesProperty(),RaceDAO.getInstance().listRaces(),waveName,race.raceNameProperty());
                     }
@@ -304,50 +303,18 @@ public class Wave {
     }
 
 
+    // Two of them are the same if they are the same row in the database. 
+    // Everything else about them can be edited while they sit in a map or a list. 
     @Override
     public int hashCode() {
-        int hash = 7;
-        hash = 67 * hash + Objects.hashCode(this.race);
-        hash = 67 * hash + Objects.hashCode(this.waveName);
-        hash = 67 * hash + Objects.hashCode(this.waveStart);
-        hash = 67 * hash + Objects.hashCode(this.waveAssignmentMethod);
-        hash = 67 * hash + Objects.hashCode(this.wavePosition);
-        return hash;
+        return 67; // the ID changes when it is saved for the first time
     }
 
     @Override
     public boolean equals(Object obj) {
-        logger.trace("Wave.equals called for " + this.IDProperty.toString());
-        if (obj == null) {
-            return false;
-        }
-        if (getClass() != obj.getClass()) {
-            return false;
-        }
-        final Wave other = (Wave) obj;
-        logger.trace("Wave.equals comparing to " + other.IDProperty.toString());
-        if (!Objects.equals(this.race, other.race)) {
-        logger.trace("Wave.equals false: race");
-        return false;
-        }
-        if (!Objects.equals(this.waveName.getValue(), other.waveName.getValue())) {
-            logger.trace("Wave.equals false: waveName: " + this.waveName + " vs " + other.waveName);
-            return false;
-        }
-        if (!Objects.equals(this.waveStart, other.waveStart)) {
-            logger.trace("Wave.equals false: waveStart");
-            return false;
-        }
-        if (this.waveAssignmentMethod != other.waveAssignmentMethod) {
-            logger.trace("Wave.equals false: waveAssignmentMethod");
-            return false;
-        }
-        if (!Objects.equals(this.wavePosition.getValue(), other.wavePosition.getValue())) {
-            logger.trace("Wave.equals false: wavePosition");
-            return false;
-        }
-        logger.trace("Wave.equals true");
-        return true;
+        if (this == obj) return true;
+        return obj instanceof Wave other && getID() != 0 && getID().equals(other.getID());
     }
+
     
 }

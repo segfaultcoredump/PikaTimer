@@ -122,14 +122,15 @@ public class AwardFilter {
                 
         
         // if we are missing data, just return true.
-        if (attribute.isEmpty() || value.isEmpty()) return true; 
+        if (attribute == null || attribute.isEmpty() || value == null || value.isEmpty() || comparisonType == null) return true; 
         
         String pvalue = "";
         if (attribute.equals("AG")) {
             pvalue = race.getAgeGroups().ageToAGString(p.getAge());
         }
-        else if (attribute.matches("^\\d+$")) value = p.getCustomAttribute(Integer.valueOf(attribute)).getValueSafe();
-        else  pvalue = p.getNamedAttribute(attribute);
+        else if (attribute.matches("^\\d+$")) pvalue = p.getCustomAttribute(Integer.valueOf(attribute)).getValueSafe();
+        else if (attribute.startsWith("sex")) pvalue = p.getAwardSex(); 
+        else  pvalue = Objects.requireNonNullElse(p.getNamedAttribute(attribute), "");
         
         logger.trace("filter() " + attribute + " " + comparisonType + " " + value + " " + pvalue);
 

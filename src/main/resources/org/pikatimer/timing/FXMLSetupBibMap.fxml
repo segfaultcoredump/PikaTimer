@@ -64,7 +64,7 @@
       </Label>
       <VBox spacing="2.0" GridPane.rowIndex="1" GridPane.rowSpan="2">
          <children>
-            <Label text="Add Single Maping">
+            <Label text="Add Single Mapping">
                <font>
                   <Font size="18.0" />
                </font>
@@ -97,7 +97,7 @@
                   <Label maxWidth="1.7976931348623157E308" HBox.hgrow="ALWAYS" />
                </children>
             </HBox>
-            <Label text="Add Repeating Maping">
+            <Label text="Add Repeating Mapping">
                <font>
                   <Font size="18.0" />
                </font>

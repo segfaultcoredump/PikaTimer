@@ -113,7 +113,7 @@ public class HTTPServices {
             ip = socket.getLocalAddress().getHostAddress();
             System.out.println("Preferred Local IPv4 Address: " + ip);
         } catch (Exception e) {
-            e.printStackTrace();
+            logger.warn("Unable to find out the preferred local address", e);
         }
             
             //localhost = InetAddress.getLocalHost();

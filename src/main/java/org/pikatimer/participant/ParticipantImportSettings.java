@@ -66,7 +66,7 @@ class ParticipantImportSettings {
         enum Kind { IGNORE, STANDARD, CUSTOM, RACE, WAVE }
 
         static final ImportTarget IGNORE = new ImportTarget(Kind.IGNORE, null, null, "Ignore");
-        static final ImportTarget RACE = new ImportTarget(Kind.RACE, null, null, "Race");
+        static final ImportTarget RACE = new ImportTarget(Kind.RACE, null, null, "Event");
         static final ImportTarget WAVE = new ImportTarget(Kind.WAVE, null, null, "Wave");
 
         static ImportTarget standard(String key, String label) {

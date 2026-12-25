@@ -87,6 +87,14 @@ public class RaceReport {
         
     }
     
+    /** For the settings that are stored by the UUID of something, like an award */
+    public void renameAttribute(String from, String to) {
+        String value = attributes.remove(from);
+        intAttributes.remove(from);
+        boolAttributes.remove(from);
+        if (value != null) attributes.put(to, value);
+    }
+    
     public void clone(RaceReport src){
         // we assume that the new race will take care of 
         // setting the race attribute when it is saved. 

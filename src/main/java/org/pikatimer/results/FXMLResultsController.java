@@ -16,15 +16,18 @@
 package org.pikatimer.results;
 
 import org.pikatimer.PikaPreferences;
+import org.pikatimer.Pikatimer;
 import org.pikatimer.event.Event;
 import org.pikatimer.event.EventDAO;
 import org.pikatimer.event.EventOptions;
 import org.pikatimer.participant.Participant;
 import org.pikatimer.participant.ParticipantDAO;
 import org.pikatimer.participant.Status;
+import org.pikatimer.participant.WaveAssigner;
 import org.pikatimer.race.Race;
 import org.pikatimer.race.RaceDAO;
 import org.pikatimer.race.Wave;
+import org.pikatimer.timing.Split;
 import org.pikatimer.util.AlphanumericComparator;
 import org.pikatimer.util.DurationFormatter;
 import org.pikatimer.util.FileTransferTypes;
@@ -37,10 +40,17 @@ import static java.lang.Double.MAX_VALUE;
 import java.nio.file.Files;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
@@ -58,7 +68,6 @@ import javafx.collections.ListChangeListener;
 import javafx.collections.ListChangeListener.Change;
 import javafx.collections.transformation.FilteredList;
 import javafx.collections.transformation.SortedList;
-import javafx.concurrent.Task;
 import javafx.event.ActionEvent;
 import javafx.event.EventType;
 import javafx.fxml.FXML;
@@ -132,8 +141,11 @@ public class FXMLResultsController  {
     @FXML ToggleSwitch autoUpdateToggleSwitch;
     @FXML ChoiceBox<String> updateTimeDelayChoiceBox;
     @FXML ProgressBar autoUpdateProgressBar;
+    @FXML Label autoUpdateStatusLabel;
+    @FXML Button recalculateButton;
     
     @FXML ChoiceBox<String> timeRoundingChoiceBox;
+    @FXML ChoiceBox<String> rankByChoiceBox;
     @FXML ChoiceBox<String>  timeFormatChoiceBox;
     @FXML ChoiceBox<Pace> paceFormatChoiceBox;
     
@@ -151,17 +163,26 @@ public class FXMLResultsController  {
     @FXML CheckBox useCustomHeaderCheckBox;
     
     
-    final Map<Race,TableView> raceTableViewMap = new ConcurrentHashMap();
+    // Goes into the user data of the columns that show a Score
+    private static final String SCORED = "scored";
+    private static final String CHIP = "Chip Time";
+    private static final String GUN = "Gun Time";
+    private static final String DEFAULT_INTERVAL = "5m";
+    
+    final Map<Race,TableView<Result>> raceTableViewMap = new ConcurrentHashMap();
+    private final Map<Race,FilteredList<Result>> raceFilterMap = new ConcurrentHashMap<>();
+    private final Set<Race> changedSplits = new HashSet<>();
     final Map<Race,VBox> raceReportsUIMap = new ConcurrentHashMap();
     final RaceDAO raceDAO = RaceDAO.getInstance();
     final ResultsDAO resultsDAO = ResultsDAO.getInstance();
     final ParticipantDAO participantDAO = ParticipantDAO.getInstance();
     
     private Race activeRace;
+    private int autoUpdateSeconds = 0;
     
     private final Event event = Event.getInstance();
     private final EventDAO eventDAO = EventDAO.getInstance();
-    private final EventOptions eventOptions = eventDAO.getEventOptions();;
+    private final EventOptions eventOptions = eventDAO.getEventOptions();
     //private final BooleanProperty populateAwardSettingsInProgress = new SimpleBooleanProperty(FALSE);
 
     /**
@@ -184,6 +205,8 @@ public class FXMLResultsController  {
         timeRoundingChoiceBox.setItems(FXCollections.observableArrayList("Down", "Up", "Half"));
         timeFormatChoiceBox.setItems(FXCollections.observableArrayList("HH:MM:ss","[HH:]MM:ss", "[HH:]MM:ss.S", "[HH:]MM:ss.SS", "[HH:]MM:ss.SSS"));
         paceFormatChoiceBox.setItems(FXCollections.observableArrayList(Pace.values()));
+        rankByChoiceBox.setItems(FXCollections.observableArrayList(CHIP, GUN));
+        rankByChoiceBox.setTooltip(new Tooltip("Which finish time decides the overall, sex, and age group places"));
         
         
         initializeAutoUpdate();
@@ -193,6 +216,14 @@ public class FXMLResultsController  {
         
         updateNowButton.setOnAction((ActionEvent e) -> {
             resultsDAO.processAllReports();
+        });
+        
+        recalculateButton.setTooltip(new Tooltip("Start over with the results of all events from the times and overrides we have"));
+        recalculateButton.disableProperty().bind(resultsDAO.busyProperty());
+        recalculateButton.setOnAction((ActionEvent e) -> recalculateAll());
+        
+        resultsSearchTextField.textProperty().addListener((observable, oldValue, newValue) -> {
+            raceFilterMap.forEach((r, results) -> results.setPredicate(res -> matchesSearch(res, r)));
         });
         
         raceComboBox.getSelectionModel().selectedIndexProperty().addListener((ObservableValue<? extends Number> observableValue, Number number, Number number2) -> {
@@ -222,18 +253,20 @@ public class FXMLResultsController  {
             if( ! raceTableViewMap.containsKey(activeRace)) {
                 rebuildResultsTableView(activeRace);
             
-                activeRace.splitsProperty().addListener( new ListChangeListener() {
-
-                    @Override
-                    public void onChanged(ListChangeListener.Change change) {
-                        logger.debug("The list of splits has changed...");
-                        TableView oldTableView = raceTableViewMap.get(activeRace);
-                        rebuildResultsTableView(activeRace);
-                        if (raceComboBox.getSelectionModel().getSelectedItem().equals(activeRace)) {
+                final Race r = activeRace;
+                r.splitsProperty().addListener((ListChangeListener.Change<? extends Split> change) -> {
+                    // The event is still in the middle of it, and there are more changes to come 
+                    if (!changedSplits.add(r)) return;
+                    Platform.runLater(() -> {
+                        logger.debug("The list of splits has changed for {}", r.getRaceName());
+                        changedSplits.remove(r);
+                        TableView oldTableView = raceTableViewMap.get(r);
+                        rebuildResultsTableView(r);
+                        if (r.equals(activeRace)) {
                             resultsGridPane.getChildren().remove(oldTableView);
-                            resultsGridPane.add(raceTableViewMap.get(activeRace), 0, 1);
+                            resultsGridPane.add(raceTableViewMap.get(r), 0, 1);
                         }
-                    }
+                    });
                 });
                 
                 
@@ -255,6 +288,7 @@ public class FXMLResultsController  {
                 raceDAO.updateRace(activeRace);
             }
             timeRoundingChoiceBox.getSelectionModel().select(rm);
+            rankByChoiceBox.getSelectionModel().select(activeRace.rankByGun() ? GUN : CHIP);
              
             String paceName = activeRace.getStringAttribute("PaceDisplayFormat");
             Pace pace; 
@@ -287,14 +321,6 @@ public class FXMLResultsController  {
                 raceDAO.updateRace(activeRace);
             }
             useCustomHeaderCheckBox.selectedProperty().set(activeRace.getBooleanAttribute("useCustomHeaders"));
-            useCustomHeaderCheckBox.selectedProperty().addListener((ob, oldP, newP) -> {
-                if (activeRace.getBooleanAttribute("useCustomHeaders") == newP) return;
-                
-                if (newP) setupHeaders(null);
-                activeRace.setBooleanAttribute("useCustomHeaders", newP);
-                raceDAO.updateRace(activeRace);
-            
-            });
             // Setup the started/finished/pending counters
 //            resultsDAO.getResults(activeRace.getID()).addListener((ListChangeListener.Change<? extends Result> c) -> {
 //                logger.debug("Race Result List Changed...");
@@ -303,13 +329,12 @@ public class FXMLResultsController  {
             
             FilteredList<Result> finishedFilteredParticipantsList = new FilteredList<>(resultsDAO.getResults(activeRace.getID()), res -> {
                 if (res.getFinishDuration().equals(Duration.ZERO)) return false;
-                if (Status.GOOD.equals(participantDAO.getParticipantByBib(res.getBib()).statusProperty().get())) return true;
-                return false;
+                Participant p = participantDAO.getParticipantByBib(res.getBib());
+                return p != null && Status.GOOD.equals(p.getStatus());
             });
             FilteredList<Result> dnfFilteredParticipantsList = new FilteredList<>(resultsDAO.getResults(activeRace.getID()), res -> {
-                logger.trace("DQ/DNF Check: " + res.getBib() + " " + participantDAO.getParticipantByBib(res.getBib()).dnfProperty().get());
-                if (Status.GOOD.equals(participantDAO.getParticipantByBib(res.getBib()).getStatus())) return false;
-                return true;
+                Participant p = participantDAO.getParticipantByBib(res.getBib());
+                return p != null && !Status.GOOD.equals(p.getStatus());
             });
             startedCountLabel.textProperty().bind(Bindings.size(resultsDAO.getResults(activeRace.getID())).asString());
             withdrawnCountLabel.textProperty().bind(Bindings.size(dnfFilteredParticipantsList).asString());
@@ -321,8 +346,25 @@ public class FXMLResultsController  {
             withdrawnLabel.managedProperty().bind(Bindings.size(dnfFilteredParticipantsList).isNotEqualTo(0));
         });
         
+        useCustomHeaderCheckBox.selectedProperty().addListener((ob, oldP, newP) -> {
+            if (activeRace == null || newP.equals(activeRace.getBooleanAttribute("useCustomHeaders"))) return;
+
+            if (newP) setupHeaders(null);
+            activeRace.setBooleanAttribute("useCustomHeaders", newP);
+            raceDAO.updateRace(activeRace);
+        });
+        
+        // These settings belong to the event that is shown
+        rankByChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue,  newValue) -> {
+            Race r = activeRace;
+            if (newValue != null && GUN.equals(newValue) != r.rankByGun()) {
+                logger.debug("Race: rankBy changed from " + oldValue + " to " + newValue);
+                r.setStringAttribute("rankBy", GUN.equals(newValue) ? "GUN" : "CHIP");
+                raceDAO.updateRace(r);
+            }
+         });
         timeRoundingChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue,  newValue) -> {
-            Race r = raceComboBox.getValue();
+            Race r = activeRace;
             if (newValue != null && !newValue.equals(r.getStringAttribute("TimeRoundingMode"))) {
                 logger.debug("EventOptions: TimeRoundingMode changed from " + oldValue + " to " + newValue);
                 r.setStringAttribute("TimeRoundingMode", newValue);
@@ -330,7 +372,7 @@ public class FXMLResultsController  {
             }
          });
         timeFormatChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue,  newValue) -> {
-            Race r = raceComboBox.getValue();
+            Race r = activeRace;
             if (newValue != null && !newValue.equals(r.getStringAttribute("TimeDisplayFormat"))) {
                 logger.debug("Race: TimeDisplayFormat changed from " + oldValue + " to " + newValue);
                 r.setStringAttribute("TimeDisplayFormat", newValue);
@@ -338,7 +380,7 @@ public class FXMLResultsController  {
             }
          });
         paceFormatChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue,  newValue) -> {
-            Race r = raceComboBox.getValue();
+            Race r = activeRace;
             if (newValue != null && !newValue.name().equals(r.getStringAttribute("PaceDisplayFormat"))) {
                 logger.debug("Race: PaceDisplayFormat changed from " + oldValue + " to " + newValue);
                 r.setStringAttribute("PaceDisplayFormat", newValue.name());
@@ -354,7 +396,7 @@ public class FXMLResultsController  {
     
     private void rebuildResultsTableView(Race r) {
         // create a table
-                TableView<Result> table = new TableView();
+                TableView<Result> table = new TableView<>();
                 
                 table.setPlaceholder(new Label("No results for the " + r.getRaceName() + " have been entered yet"));
                 
@@ -393,7 +435,7 @@ public class FXMLResultsController  {
                 });
                 // AgeGroup
                 TableColumn<Result,Number> agColumn = new TableColumn("AG");
-                agColumn.setPrefWidth(40.0);
+                agColumn.setPrefWidth(50.0);
                 table.getColumns().add(agColumn);
                 agColumn.setCellFactory(column -> new AgeGroupTableCell());
                 agColumn.setCellValueFactory(cellData -> {
@@ -415,6 +457,18 @@ public class FXMLResultsController  {
                         return p.statusProperty();
                     }
                 });
+                
+                // The places, and what to look into
+                Comparator<Integer> byPlace = Comparator.nullsLast(Comparator.naturalOrder());
+                TableColumn<Result,Score> placeColumn = scoreColumn("Place", 60, s -> placeText(s.place()), Comparator.comparing(Score::place, byPlace));
+                table.getColumns().add(placeColumn);
+                table.getColumns().add(scoreColumn("Sex Place", 75, s -> placeText(s.sexPlace()), Comparator.comparing(Score::sexPlace, byPlace)));
+                table.getColumns().add(scoreColumn("AG Place", 75, s -> placeText(s.agPlace()), Comparator.comparing(Score::agPlace, byPlace)));
+                
+                TableColumn<Result,Score> flagsColumn = scoreColumn("Flags", 140, Score::flags, 
+                        Comparator.comparing(Score::flags, Comparator.comparing(String::isEmpty).thenComparing(new AlphanumericComparator<String>())));
+                flagsColumn.setStyle("-fx-alignment: CENTER-LEFT;");
+                table.getColumns().add(flagsColumn);
                 
                 // start
                 TableColumn<Result,Duration> startColumn = new TableColumn("Start (TOD)");
@@ -490,7 +544,7 @@ public class FXMLResultsController  {
                 }
                 
                 // finish
-                TableColumn<Result,Duration> finishColumn = new TableColumn("Finish");
+                TableColumn<Result,Duration> finishColumn = new TableColumn("Chip");
                 finishColumn.setCellValueFactory(cellData -> {
                     return cellData.getValue().finishTimeProperty(); 
                 });
@@ -526,71 +580,24 @@ public class FXMLResultsController  {
                 finishTODColumn.setStyle( "-fx-alignment: CENTER-RIGHT;");
                 table.getColumns().add(finishTODColumn);
                                 
-                // set the default sort order to the finish time
+                // What the reports show: rounded, and with any penalties and bonuses
+                Comparator<Duration> byTime = Comparator.nullsLast(Comparator.naturalOrder());
+                table.getColumns().add(scoreColumn("Official Chip", 90, Score::chipText, Comparator.comparing(Score::chip, byTime)));
+                table.getColumns().add(scoreColumn("Official Gun", 90, Score::gunText, Comparator.comparing(Score::gun, byTime)));
+                
+                // Sort them by place, and by the finish time until they have one
+                placeColumn.setSortType(SortType.ASCENDING);
 		finishColumn.setSortType(SortType.ASCENDING);
-		table.getSortOrder().clear();
-                table.getSortOrder().add(finishColumn);
+		table.getSortOrder().setAll(placeColumn, finishColumn);
                 
                 // Deal with the filtering and such. 
                 
                 // TODO Only filter on the visible colums 
                 // 1. Wrap the ObservableList in a FilteredList (initially display all data).
-                FilteredList<Result> filteredParticipantsList = new FilteredList(resultsDAO.getResults(r.getID()), p -> true);
+                // 2. The search box changes the filter for all of the tables
+                FilteredList<Result> filteredParticipantsList = new FilteredList<>(resultsDAO.getResults(r.getID()), res -> matchesSearch(res, r));
+                raceFilterMap.put(r, filteredParticipantsList);
 
-                // 2. Set the filter Predicate whenever the filter changes.
-                resultsSearchTextField.textProperty().addListener((observable, oldValue, newValue) -> {
-                    logger.trace("resultsSearchTextField change: " + newValue);
-                    filteredParticipantsList.setPredicate(result -> {
-                        // If filter text is empty, display all persons.
-                        if (newValue == null || newValue.isEmpty()) {
-                            return true;
-                        }
-                        
-                        Participant participant = participantDAO.getParticipantByBib(result.getBib());
-                        if (participant == null) { 
-                            logger.debug(" Null participant, bailing...");
-                            return false;
-                        }
-                        String searchString = resultsSearchTextField.textProperty().getValueSafe().toLowerCase().replaceAll("\\s","");
-                        if (searchString.contains(":")) {
-                            String[] keyValue = searchString.split(":", 2);
-                            if (keyValue.length < 2) return true;
-                            switch (keyValue[0]) {
-                                case "bib":  
-                                        if (participant.getBib().equalsIgnoreCase(keyValue[1])) return true;
-                                        else return false;
-                                case "sex": ;
-                                        if (participant.getSex().equalsIgnoreCase(keyValue[1])) return true;
-                                        else return false;
-                                case "ag": 
-                                        String ag = r.getAgeGroups().ageToAGString(participant.getAge());
-                                        if (ag.equalsIgnoreCase(keyValue[1])) return true;
-                                        else if (ag.toLowerCase().startsWith(keyValue[1].toLowerCase(), 0)) return true;
-                                        else if ((participant.getSex()+ag).equalsIgnoreCase(keyValue[1])) return true;
-                                        else if ((participant.getSex()+ag).toLowerCase().startsWith(keyValue[1].toLowerCase())) return true;
-                                        else return false;
-                            }
-                        } else {
-                            String lowerCaseFilter = "(.*)(" + resultsSearchTextField.textProperty().getValueSafe() + ")(.*)";
-                            try {
-                                Pattern pattern =  Pattern.compile(lowerCaseFilter, Pattern.CASE_INSENSITIVE);
-
-                                if (    pattern.matcher(participant.getFirstName()).matches() ||
-                                        pattern.matcher(participant.getLastName()).matches() ||
-                                        pattern.matcher(participant.getFirstName() + " " + participant.getLastName()).matches() ||
-                                        pattern.matcher(StringUtils.stripAccents(participant.fullNameProperty().getValueSafe())).matches() ||
-                                        pattern.matcher(participant.getSex()+r.getAgeGroups().ageToAGString(participant.getAge())).matches() ||
-                                        pattern.matcher(participant.getBib()).matches()) {
-                                    return true; // Filter matches first/last/bib.
-                                } 
-
-                            } catch (PatternSyntaxException e) {
-                                return true;
-                            }
-                        }
-                        return false; // Does not match.
-                    });
-                });
                 // 3. Wrap the FilteredList in a SortedList. 
                 SortedList<Result> sortedResultsList = new SortedList(filteredParticipantsList);
 
@@ -623,11 +630,7 @@ public class FXMLResultsController  {
                     MenuItem clearMenuItem = new MenuItem("Clear DQ/DNF/DNS Flag");
                     clearMenuItem.setOnAction((ActionEvent event) -> {
                         // Dialog
-                        List<Participant> perps = new ArrayList();
-                        table.getSelectionModel().getSelectedItems().forEach(res -> {
-                            if (res != null && ParticipantDAO.getInstance().getParticipantByBib(res.getBib()) != null)
-                                perps.add(ParticipantDAO.getInstance().getParticipantByBib(res.getBib()));
-                        });
+                        List<Participant> perps = selectedRunners(table);
                         
                         perps.forEach(perp -> {
                             perp.setStatus(Status.GOOD);
@@ -637,14 +640,10 @@ public class FXMLResultsController  {
                     
                     
                     
-                    MenuItem dqMenuItem = new MenuItem("DQ: Disqulify");
+                    MenuItem dqMenuItem = new MenuItem("DQ: Disqualify");
                     dqMenuItem.setOnAction((ActionEvent event) -> {
                         // Dialog
-                        List<Participant> perps = new ArrayList();
-                        table.getSelectionModel().getSelectedItems().forEach(res -> {
-                            if (res != null && ParticipantDAO.getInstance().getParticipantByBib(res.getBib()) != null)
-                                perps.add(ParticipantDAO.getInstance().getParticipantByBib(res.getBib()));
-                        });
+                        List<Participant> perps = selectedRunners(table);
                         
                         // Open a dialog
                         TextInputDialog dialog = new TextInputDialog();
@@ -668,11 +667,7 @@ public class FXMLResultsController  {
                     MenuItem dnfMenuItem = new MenuItem("DNF: Did Not Finish");
                     dnfMenuItem.setOnAction((ActionEvent event) -> {
                         // Dialog
-                        List<Participant> perps = new ArrayList();
-                        table.getSelectionModel().getSelectedItems().forEach(res -> {
-                            if (res != null && ParticipantDAO.getInstance().getParticipantByBib(res.getBib()) != null)
-                                perps.add(ParticipantDAO.getInstance().getParticipantByBib(res.getBib()));
-                        });
+                        List<Participant> perps = selectedRunners(table);
                         
                         // Open a dialog
                         TextInputDialog dialog = new TextInputDialog();
@@ -696,17 +691,13 @@ public class FXMLResultsController  {
                     MenuItem dnsMenuItem = new MenuItem("DNS: Did Not Start");
                     dnsMenuItem.setOnAction((ActionEvent event) -> {
                         // Dialog
-                        List<Participant> perps = new ArrayList();
-                        table.getSelectionModel().getSelectedItems().forEach(res -> {
-                            if (res != null && ParticipantDAO.getInstance().getParticipantByBib(res.getBib()) != null)
-                                perps.add(ParticipantDAO.getInstance().getParticipantByBib(res.getBib()));
-                        });
+                        List<Participant> perps = selectedRunners(table);
                         
                         // Open a dialog
                         TextInputDialog dialog = new TextInputDialog("Did not start");
                         dialog.setTitle("Set DNS Flag");
                         dialog.setHeaderText("You are about to flag " + perps.size() + " participant(s)\nas not having started");
-                        dialog.setContentText("Please enter a optional note (optional):");
+                        dialog.setContentText("Please enter a note (optional):");
 
                         // Traditional way to get the response value.
                         Optional<String> result = dialog.showAndWait();
@@ -722,38 +713,9 @@ public class FXMLResultsController  {
                     });
 
                     Menu assignWaveMenu = new Menu("Re-Assign");
-                    //RaceDAO.getInstance().listWaves().sorted((Wave u1, Wave u2) -> u1.toString().compareTo(u2.toString())).stream().forEach(w -> {
-                    RaceDAO.getInstance().listWaves().sorted(new AlphanumericComparator()).stream().forEach(w -> {
-                        MenuItem m = new MenuItem(w.toString());
-                        m.setOnAction(e -> {
-                            table.getSelectionModel().getSelectedItems().stream().forEach(res -> {
-                                if (res != null ){
-                                    Participant part = ParticipantDAO.getInstance().getParticipantByBib(res.getBib());
-                                    part.setWaves((Wave)w);
-                                    participantDAO.updateParticipant(part);
-                                }
-                            });
-                        });
-                        assignWaveMenu.getItems().add(m);
-                    });
-
-                    RaceDAO.getInstance().listWaves().addListener((Change<? extends Wave> change) -> {
-                        assignWaveMenu.getItems().clear();
-                        //RaceDAO.getInstance().listWaves().sorted((Wave u1, Wave u2) -> u1.toString().compareTo(u2.toString())).stream().forEach(w -> {
-                        RaceDAO.getInstance().listWaves().sorted(new AlphanumericComparator()).stream().forEach(w -> {
-                            MenuItem m = new MenuItem(w.toString());
-                            m.setOnAction(e -> {
-                                table.getSelectionModel().getSelectedItems().stream().forEach(res -> {
-                                    if (res != null ){
-                                        Participant part = ParticipantDAO.getInstance().getParticipantByBib(res.getBib());
-                                        part.setWaves((Wave)w);
-                                        participantDAO.updateParticipant(part);
-                                    }
-                                });
-                            });
-                            assignWaveMenu.getItems().add(m);
-                        });
-                    });
+                    populateReassignMenu(assignWaveMenu, table, r);
+                    // The events and waves may have changed by the time somebody needs it
+                    rowMenu.setOnShowing(e -> populateReassignMenu(assignWaveMenu, table, r));
                     
                     Menu statusMenu = new Menu("Status");
                     statusMenu.getItems().addAll(dqMenuItem, dnfMenuItem, dnsMenuItem, new SeparatorMenuItem(), clearMenuItem);
@@ -790,6 +752,10 @@ public class FXMLResultsController  {
                 
                 // 7. save it
                 raceTableViewMap.put(r, table);
+                LiveScores.watch(r, () -> {
+                    // The table does not notice when it is only the scores that change
+                    if (table.getSortOrder().stream().anyMatch(c -> SCORED.equals(c.getUserData()))) table.sort();
+                });
     }
 
     
@@ -806,7 +772,7 @@ public class FXMLResultsController  {
             if (r.raceReportsProperty().isEmpty()) {
                 // create the default overall and award reports
                 
-                logger.debug("Adding default Ooverall and Award race reports");
+                logger.debug("Adding default Overall and Award race reports");
                 RaceReport overall = new RaceReport();
                 overall.setReportType(ReportTypes.OVERALL);
                 r.addRaceReport(overall);
@@ -844,52 +810,232 @@ public class FXMLResultsController  {
         outputDetailsVBox.getChildren().setAll(raceReportsUIMap.get(r));
     }
     
-    private void initializeAutoUpdate(){
-        autoUpdateToggleSwitch.selectedProperty().set(false);
-        updateTimeDelayChoiceBox.setItems(FXCollections.observableArrayList("30s", "1m", "2m", "5m"));
-        updateTimeDelayChoiceBox.disableProperty().bind(autoUpdateToggleSwitch.selectedProperty().not());
-        autoUpdateProgressBar.disableProperty().bind(autoUpdateToggleSwitch.selectedProperty().not());
-        updateTimeDelayChoiceBox.getSelectionModel().selectLast();
-        
-        Task autoUpdateTask = new Task<Void>() {
-
-            @Override 
-            public Void call() {
-                String delayString = "30s";
-                int delay = 30;
-                int counter = 0;
-                while(true) {
-                    try {
-                        if (autoUpdateToggleSwitch.selectedProperty().not().get()) counter = 0;
-                        
-                        delayString=updateTimeDelayChoiceBox.getSelectionModel().getSelectedItem();
-                        delay = Integer.parseUnsignedInt(delayString.replaceAll("\\D+", ""));
-                        if (delayString.contains("m")) delay = delay * 60;
-                        logger.trace("Auto-Update timer " + (delay-counter) + "s (" + counter + "/" + delay + ")");
-                        
-                        if (counter >= delay) {
-                            counter = 0;
-                            resultsDAO.processAllReports();
-                            updateMessage("Processing...");
-                        } else counter++;
-                        
-                        updateProgress(counter, delay);
-                        Thread.sleep(1000);
-                        updateMessage((delay-counter) + "s");
-                    } catch (Exception ex) {
-                        logger.debug("AutoUpdateReportsThread Exception: " + ex.getMessage());
-                    }
-
-                }
+    private static TableColumn<Result,Score> scoreColumn(String title, double width, Function<Score,String> text, Comparator<Score> order) {
+        TableColumn<Result,Score> column = new TableColumn<>(title);
+        column.setUserData(SCORED);
+        column.setPrefWidth(width);
+        column.setCellValueFactory(cellData -> cellData.getValue().scoreProperty());
+        column.setComparator(order);
+        column.setStyle("-fx-alignment: CENTER-RIGHT;");
+        column.setCellFactory(c -> new TableCell<>() {
+            @Override
+            protected void updateItem(Score s, boolean empty) {
+                super.updateItem(s, empty);
+                String shown = empty || s == null ? "" : text.apply(s);
+                setText(shown);
+                // The flags may not fit
+                setTooltip(shown.isEmpty() ? null : new Tooltip(shown));
             }
-        };
-        Thread processNewResultThread = new Thread(autoUpdateTask);
-        processNewResultThread.setName("Thread-AutoUpdateReportsThread");
-        processNewResultThread.setDaemon(true);
-        processNewResultThread.start();
-        autoUpdateProgressBar.progressProperty().bind(autoUpdateTask.progressProperty());
+        });
+        return column;
     }
     
+    private static String placeText(Integer place) {
+        return place == null ? "" : place.toString();
+    }
+    
+    private List<Participant> selectedRunners(TableView<Result> table) {
+        return table.getSelectionModel().getSelectedItems().stream().filter(Objects::nonNull)
+                .map(res -> participantDAO.getParticipantByBib(res.getBib())).filter(Objects::nonNull).toList();
+    }
+    
+    private void populateReassignMenu(Menu menu, TableView<Result> table, Race r) {
+        List<MenuItem> items = new ArrayList<>();
+        List<Wave> waves = new ArrayList<>(raceDAO.listWaves());
+        waves.sort(new AlphanumericComparator<>());
+        waves.forEach(w -> {
+            MenuItem m = new MenuItem(w.toString());
+            m.setOnAction(e -> WaveAssigner.showBlocked(WaveAssigner.reassign(selectedRunners(table), r, w)));
+            items.add(m);
+        });
+        menu.getItems().setAll(items);
+    }
+    
+    private boolean matchesSearch(Result result, Race r) {
+        String search = resultsSearchTextField.textProperty().getValueSafe();
+        // If filter text is empty, display all persons.
+        if (search.isEmpty()) return true;
+        
+        Participant participant = participantDAO.getParticipantByBib(result.getBib());
+        if (participant == null) return false;
+        
+        String ag = r.getAgeGroups().ageToAGString(participant.getAge());
+        String searchString = search.toLowerCase().replaceAll("\\s","");
+        if (searchString.contains(":")) {
+            String[] keyValue = searchString.split(":", 2);
+            switch (keyValue[0]) {
+                case "bib":  
+                    return participant.getBib().equalsIgnoreCase(keyValue[1]);
+                case "sex":
+                    return participant.getSex().equalsIgnoreCase(keyValue[1]);
+                case "ag": 
+                    return ag.toLowerCase().startsWith(keyValue[1]) 
+                            || (participant.getSex() + ag).toLowerCase().startsWith(keyValue[1]);
+                default: 
+                    return false;
+            }
+        } 
+        
+        try {
+            Pattern pattern =  Pattern.compile("(.*)(" + search + ")(.*)", Pattern.CASE_INSENSITIVE);
+            return pattern.matcher(participant.getFirstName()).matches() ||
+                    pattern.matcher(participant.getLastName()).matches() ||
+                    pattern.matcher(participant.getFirstName() + " " + participant.getLastName()).matches() ||
+                    pattern.matcher(StringUtils.stripAccents(participant.fullNameProperty().getValueSafe())).matches() ||
+                    pattern.matcher(participant.getSex() + ag).matches() ||
+                    pattern.matcher(participant.getBib()).matches();
+        } catch (PatternSyntaxException e) {
+            return true;
+        }
+    }
+    
+    private void recalculateAll() {
+        resultsDAO.recalculateAll(() -> Platform.runLater(this::saveScoringVersion));
+    }
+    
+    private void saveScoringVersion() {
+        eventOptions.setIntegerAttribute("scoringVersion", ResultCalculator.SCORING_VERSION);
+        eventDAO.saveEventOptions(eventOptions);
+    }
+    
+    /** What we need to know from the user once the event is on the screen */
+    public void eventOpened() {
+        warnAboutEligibility();
+        askToRecalculate();
+        askToResumeAutoUpdate();
+    }
+    
+    private boolean isCurrentScoringVersion() {
+        Integer version = eventOptions.getIntegerAttribute("scoringVersion");
+        return version != null && version >= ResultCalculator.SCORING_VERSION;
+    }
+    
+    /**
+     * Older versions ignored the Award Eligible switch, and saved the first runner 
+     * that was added by hand after opening a file with the switch off. 
+     */
+    private void warnAboutEligibility() {
+        if (isCurrentScoringVersion()) return;
+        
+        List<String> runners = ParticipantDAO.getInstance().listParticipants().stream()
+                .filter(p -> Boolean.FALSE.equals(p.getAwardEligible()))
+                .map(p -> (p.getBib() == null || p.getBib().isBlank() ? "No bib" : p.getBib()) + ": " + p.fullNameProperty().getValueSafe())
+                .toList();
+        if (runners.isEmpty()) return;
+        
+        Alert alert = new Alert(AlertType.WARNING);
+        alert.initOwner(Pikatimer.getPrimaryStage());
+        alert.setTitle("Award Eligible");
+        alert.setHeaderText("Runners who will not get awards: " + runners.size());
+        alert.setContentText("Award Eligible is off for the runners below. Older versions of PikaTimer ignored this setting, "
+                + "and sometimes turned it off by mistake for a runner who was added by hand.\n\n"
+                + "Please check them on the Participants tab.\n\n"
+                + String.join("\n", runners.subList(0, Math.min(runners.size(), 15)))
+                + (runners.size() > 15 ? "\nand " + (runners.size() - 15) + " more" : ""));
+        alert.getDialogPane().setPrefWidth(520);
+        alert.showAndWait();
+    }
+    
+    private void askToRecalculate() {
+        if (isCurrentScoringVersion()) return;
+        if (!resultsDAO.hasStoredResults()) {
+            saveScoringVersion();
+            return;
+        }
+        
+        ButtonType nowButtonType = new ButtonType("Recalculate Now", ButtonData.YES);
+        ButtonType laterButtonType = new ButtonType("Later", ButtonData.CANCEL_CLOSE);
+        Alert alert = new Alert(AlertType.CONFIRMATION);
+        alert.initOwner(Pikatimer.getPrimaryStage());
+        alert.setTitle("Recalculate Results");
+        alert.setHeaderText("The results in this file were calculated by an older version of PikaTimer");
+        alert.setContentText("Some of the rules for start, split, and finish times have been fixed since then, so a few of the results may change.\n\n"
+                + "If you choose Later, the stored results stay as they are. Only runners with new times or changes "
+                + "are calculated with the new rules, and we will ask again the next time you open this file. "
+                + "You can also use the Recalculate All button on the Results tab at any time.");
+        alert.getDialogPane().setPrefWidth(520);
+        alert.getButtonTypes().setAll(nowButtonType, laterButtonType);
+        if (alert.showAndWait().orElse(laterButtonType) == nowButtonType) recalculateAll();
+    }
+    
+    private void askToResumeAutoUpdate() {
+        if (!TRUE.equals(eventOptions.getBooleanAttribute("autoProcess"))) return;
+        
+        ButtonType resumeButtonType = new ButtonType("Resume", ButtonData.YES);
+        ButtonType offButtonType = new ButtonType("Leave Off", ButtonData.CANCEL_CLOSE);
+        Alert alert = new Alert(AlertType.CONFIRMATION);
+        alert.initOwner(Pikatimer.getPrimaryStage());
+        alert.setTitle("Auto-Process Reports");
+        alert.setHeaderText("The reports were being processed automatically the last time this file was open");
+        alert.setContentText("Do you want to resume processing all enabled reports every " + updateTimeDelayChoiceBox.getValue() + "?");
+        alert.getDialogPane().setPrefWidth(520);
+        alert.getButtonTypes().setAll(resumeButtonType, offButtonType);
+        if (alert.showAndWait().orElse(offButtonType) == resumeButtonType) autoUpdateToggleSwitch.setSelected(true);
+        else saveAutoUpdate();
+    }
+    
+    private void saveAutoUpdate() {
+        eventOptions.setBooleanAttribute("autoProcess", autoUpdateToggleSwitch.isSelected());
+        eventOptions.setStringAttribute("autoProcessInterval", updateTimeDelayChoiceBox.getValue());
+        eventDAO.saveEventOptions(eventOptions);
+    }
+    
+    private void initializeAutoUpdate(){
+        autoUpdateToggleSwitch.selectedProperty().set(false);
+        
+        updateTimeDelayChoiceBox.setItems(FXCollections.observableArrayList("30s", "1m", "2m", "5m"));
+        String interval = eventOptions.getStringAttribute("autoProcessInterval");
+        updateTimeDelayChoiceBox.getSelectionModel().select(updateTimeDelayChoiceBox.getItems().contains(interval) ? interval : DEFAULT_INTERVAL);
+        
+        updateTimeDelayChoiceBox.disableProperty().bind(autoUpdateToggleSwitch.selectedProperty().not());
+        autoUpdateProgressBar.disableProperty().bind(autoUpdateToggleSwitch.selectedProperty().not());
+        
+        autoUpdateToggleSwitch.selectedProperty().addListener((observable, oldValue, newValue) -> {
+            autoUpdateSeconds = 0;
+            showAutoUpdate();
+            saveAutoUpdate();
+        });
+        updateTimeDelayChoiceBox.getSelectionModel().selectedItemProperty().addListener((observable, oldValue, newValue) -> {
+            showAutoUpdate();
+            saveAutoUpdate();
+        });
+        showAutoUpdate();
+        
+        // Not an animation, those may stop when the display goes to sleep
+        Executors.newSingleThreadScheduledExecutor(task -> {
+            Thread t = new Thread(task, "Thread-AutoUpdateReportsThread");
+            t.setDaemon(true);
+            return t;
+        }).scheduleAtFixedRate(() -> Platform.runLater(this::autoUpdateTick), 1, 1, TimeUnit.SECONDS);
+    }
+    
+    private int autoUpdateDelay() {
+        String interval = updateTimeDelayChoiceBox.getValue();
+        int delay = Integer.parseInt(interval.replaceAll("\\D+", ""));
+        return interval.endsWith("m") ? delay * 60 : delay;
+    }
+    
+    private void autoUpdateTick() {
+        if (!autoUpdateToggleSwitch.isSelected()) return;
+        if (++autoUpdateSeconds >= autoUpdateDelay()) {
+            autoUpdateSeconds = 0;
+            resultsDAO.processAllReports();
+        }
+        showAutoUpdate();
+    }
+    
+    private void showAutoUpdate() {
+        if (autoUpdateToggleSwitch.isSelected()) {
+            int delay = autoUpdateDelay();
+            autoUpdateProgressBar.setProgress((double) autoUpdateSeconds / delay);
+            autoUpdateStatusLabel.setText("Next update in " + Math.max(0, delay - autoUpdateSeconds) + "s");
+            autoUpdateStatusLabel.setStyle("");
+        } else {
+            autoUpdateProgressBar.setProgress(0);
+            autoUpdateStatusLabel.setText("Auto-process is OFF");
+            autoUpdateStatusLabel.setStyle("-fx-font-weight: bold; -fx-text-fill: #b04a00;");
+        }
+    }
     private void initializeOutputDestinations(){
         
         

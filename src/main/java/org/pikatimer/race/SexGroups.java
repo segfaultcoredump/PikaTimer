@@ -64,7 +64,8 @@ public class SexGroups {
     
     private final ObservableList<SexCode> sexCodeObservableList = FXCollections.observableArrayList(SexCode.extractor());
     private List<SexCode> sexCodeList;
-    private final Map<String,String> sexCodeMap = new HashMap();
+    // Replaced as a whole. The reports read it in the background.
+    private volatile Map<String,String> sexCodeMap = Map.of();
 
     public SexGroups() {
         sexCodeObservableList.addListener((ListChangeListener<SexCode>) c -> {rebuildSexCodeMap(); });
@@ -76,11 +77,11 @@ public class SexGroups {
         setHandling(src.sexHandling);
         sexCodeList = new ArrayList();
         sexCodeObservableList.clear();
-        src.sexCodeList.forEach(sc -> {
+        src.sexCodeListProperty().forEach(sc -> {
             SexCode newSC = new SexCode();
             newSC.setCode(sc.getCode());
             newSC.setLabel((sc.getLabel()));
-            sexCodeList.add(sc);
+            sexCodeList.add(newSC);
         });
         sexCodeObservableList.addAll(getSexCodeList());
         rebuildSexCodeMap();
@@ -125,10 +126,11 @@ public class SexGroups {
     }
 
     public void rebuildSexCodeMap() {
-        sexCodeMap.clear();
+        Map<String,String> codes = new HashMap<>();
         sexCodeObservableList.forEach(sc -> {
-            sexCodeMap.put(sc.getCode(), sc.getLabel());
+            codes.put(sc.getCode(), sc.getLabel());
         });
+        sexCodeMap = codes;
     }
     
     public String getLabelFromCode(String c){
@@ -158,52 +160,53 @@ public class SexGroups {
     public void addSexCode(SexCode sc){
         logger.debug("SexGroups:addSexCode() called");
         sexCodeObservableList.add(sc);
-        sexCodeMap.put(sc.getCode(), sc.getLabel());
         sexCodeList = sexCodeObservableList;
     }
     
     public void removeSexCode(SexCode sc){
         logger.debug("SexGroups:removeSexCode() called");
         sexCodeObservableList.remove(sc);
-        sexCodeMap.remove(sc.getCode());
         sexCodeList = sexCodeObservableList;
     }
     
+    // Only used for awards, so an award sex override replaces the registered one
     List<String> listSexGroups(Participant p){
+        String sex = p.getAwardSex();
         List<String> s = new ArrayList();
         switch(sexHandling) {
             case OFI -> {
                 //"Open/Female (Inclusive)")
                 s.add("Open");
-                if (p.getSex().startsWith("F")) s.add(getLabelFromCode(p.getSex()));
+                if (sex.startsWith("F")) s.add(getLabelFromCode(sex));
             }
             case OFE -> {
                 // "Open/Female (Exclusive)"),
-                if (p.getSex().startsWith("F")) s.add(getLabelFromCode(p.getSex()));
+                if (sex.startsWith("F")) s.add(getLabelFromCode(sex));
                 else s.add("Open");
             }
             case ALL -> {
                 // "Awards for each value"),
-                if (! p.getSex().isEmpty()) s.add(getLabelFromCode(p.getSex()));
+                if (! sex.isEmpty()) s.add(getLabelFromCode(sex));
             }
             case MF -> {
                 // "M/F Only");
-                if (p.getSex().startsWith("M") || p.getSex().startsWith("F")) s.add(getLabelFromCode(p.getSex()));
+                if (sex.startsWith("M") || sex.startsWith("F")) s.add(getLabelFromCode(sex));
             } 
         }
         return s;
     }
 
     Boolean eligibilityFilter(Participant p) {
+        String sex = p.getAwardSex();
         switch(sexHandling) {
             case OFI: //"Open/Female (Inclusive)")
             case OFE: // "Open/Female (Exclusive)"),
                 return true;
             case ALL: // "Awards for each value"),
-                if (p.getSex().isEmpty()) return false;
+                if (sex.isEmpty()) return false;
                 return true;
             case MF: // "M/F Only");              
-                if (p.getSex().startsWith("M") || p.getSex().startsWith("F")) return true;
+                if (sex.startsWith("M") || sex.startsWith("F")) return true;
                 return false; 
         }
         return true;

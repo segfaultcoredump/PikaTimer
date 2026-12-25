@@ -17,6 +17,7 @@
 package org.pikatimer;
 
 import org.pikatimer.event.Event;
+import org.pikatimer.results.FXMLResultsController;
 import org.pikatimer.results.ResultsDAO;
 import javafx.animation.PauseTransition;
 import javafx.beans.binding.Bindings;
@@ -39,6 +40,12 @@ public class FXMLpikaController   {
     @FXML private Label eventDate;
     @FXML private TabPane mainTabPane; 
     @FXML private HBox busyIndicator;
+    @FXML private FXMLResultsController resultsTabPageController; // from the fx:include
+    /** The main window is up. Called on the JavaFX thread. */
+    void eventOpened() {
+        resultsTabPageController.eventOpened();
+    }
+    
     /**
      * Initializes the controller class.
      */

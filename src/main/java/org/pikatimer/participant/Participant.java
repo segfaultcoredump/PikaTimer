@@ -535,6 +535,17 @@ public class Participant {
             //setBirthday(LocalDateTime.ofInstant(instant, ZoneId.systemDefault()).toLocalDate());
         }
     }
+    /** 
+     * If we know their birthday
+     * @return true if they are older or younger than we thought
+     */
+    public boolean updateAge(LocalDate eventDate) {
+        if (birthday == null) return false;
+        Integer age = Period.between(birthday, eventDate).getYears();
+        if (age.equals(getAge())) return false;
+        setAge(age);
+        return true;
+    }
     public ObjectProperty<LocalDate> birthdayProperty() {
         return birthdayProperty;
     }
@@ -597,29 +608,32 @@ public class Participant {
         waveIDSet = w; 
     }
     
+    // Other threads look at the IDs, so they only ever get to see a complete set
+    private static Set<Integer> idsOf(List<Wave> waves) {
+        Set<Integer> ids = new HashSet<>();
+        waves.forEach(w -> ids.add(w.getID()));
+        return ids;
+    }
+    
     public void setWaves(List<Wave> w) {
         logger.debug("SetWaves(List) called with " + w.size());
         // copy first: ObservableList.setAll() clears before adding, so
         // passing our own waves list (or a view of it) would empty it.
         waves.setAll(new ArrayList<>(w));
-        waveIDSet = new HashSet();
-        waves.stream().forEach(n -> {waveIDSet.add(n.getID());});
+        waveIDSet = idsOf(waves);
         Platform.runLater(() -> wavesChangedCounterProperty.setValue(wavesChangedCounterProperty.get()+1));
     }
     public void setWaves(Set<Wave> w){
         logger.debug("SetWaves(Set) called with " + w.size());
         waves.setAll(new ArrayList<>(w));
-        waveIDSet = new HashSet();
-        waves.stream().forEach(n -> {waveIDSet.add(n.getID());});
+        waveIDSet = idsOf(waves);
         Platform.runLater(() -> wavesChangedCounterProperty.setValue(wavesChangedCounterProperty.get()+1));
 
     }
     public void setWaves(Wave w) {
         logger.debug("Participant.setWaves(Wave w)");
         waves.setAll(w);
-        
-        waveIDSet = new HashSet();
-        waveIDSet.add(w.getID()); 
+        waveIDSet = idsOf(waves);
         Platform.runLater(() -> wavesChangedCounterProperty.setValue(wavesChangedCounterProperty.get()+1));
 
     }
@@ -629,7 +643,9 @@ public class Participant {
         else { 
             //logger.debug("Participant.addWave(Wave w) " + w.getID());
             waves.add(w); 
-            waveIDSet.add(w.getID()); 
+            Set<Integer> ids = new HashSet<>(waveIDSet);
+            ids.add(w.getID());
+            waveIDSet = ids;
         }
         Platform.runLater(() -> wavesChangedCounterProperty.setValue(wavesChangedCounterProperty.get()+1));
     }
@@ -689,7 +705,9 @@ public class Participant {
     @Transient
     public String getAwardSex(){
         if (awardSexOverride == null || awardSexOverride.isBlank()) return sexProperty.getValueSafe();
-        return awardSexOverride;
+        // The same rules as setSex()
+        String sex = awardSexOverride.trim().toUpperCase();
+        return sex.startsWith("M") || sex.startsWith("F") ? sex.substring(0, 1) : sex;
     }
     
     @ElementCollection(fetch = FetchType.EAGER)

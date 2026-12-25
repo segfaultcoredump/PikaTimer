@@ -94,7 +94,6 @@ import javafx.scene.layout.VBox;
 import org.controlsfx.control.ToggleSwitch;
 import org.controlsfx.dialog.Wizard;
 import org.controlsfx.dialog.WizardPane;
-import org.hibernate.Session;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.slf4j.Logger;
@@ -170,16 +169,11 @@ public class RunSignUpDAO {
     private RSUConfig getRSUConfig() {
 
         if (rsuConfig == null) {
-            final List<RSUConfig> list;
-
             // Let's see if we have anything in the DB... 
-            Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-            s.beginTransaction();
-
             logger.debug("RunSignUpDAO:: loading existing RSU Config from db");
 
             try {
-                list = s.createQuery("from RSUConfig").list();
+                final List<RSUConfig> list = HibernateUtil.fromTransaction(s -> s.createQuery("from RSUConfig", RSUConfig.class).list());
 
                 logger.debug("RunSignUpDAO::getRSUConfig found " + list.size() + " rsu configs");
 
@@ -188,9 +182,8 @@ public class RunSignUpDAO {
                     isSetup.set(true);
                 }
             } catch (Exception e) {
-                logger.debug(e.getMessage());
+                logger.error("Unable to load the RunSignUp settings", e);
             }
-            s.getTransaction().commit();
         }
 
         // are we still null? 
@@ -2456,10 +2449,7 @@ public class RunSignUpDAO {
                 rsuConf.setNormalizeCapitalization(StringCapitalizationNormalizer.valueOf(setupData.get("stringNormalize")));
 
                 // Save config to DB
-                Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-                s.beginTransaction();
-                s.saveOrUpdate(rsuConf);
-                s.getTransaction().commit();
+                HibernateUtil.inTransaction(s -> s.saveOrUpdate(rsuConf));
 
                 isSetup.set(true);
                 
@@ -2656,14 +2646,7 @@ public class RunSignUpDAO {
 
     private synchronized void saveRSUConfig() {
         logger.debug("RunSignUpDAO: saving RSU config");
-        Session s = HibernateUtil.getSessionFactory().getCurrentSession();
-        boolean startedTx = false;
-        if (!s.getTransaction().isActive()) {
-            s.beginTransaction();
-            startedTx = true;
-        }
-        s.saveOrUpdate(rsuConfig);
-        if (startedTx) s.getTransaction().commit();
+        HibernateUtil.inTransaction(s -> s.saveOrUpdate(rsuConfig));
     }
 
     /**

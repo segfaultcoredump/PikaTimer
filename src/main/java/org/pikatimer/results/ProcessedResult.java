@@ -71,6 +71,18 @@ public class ProcessedResult implements Comparable<ProcessedResult>{
     Duration ocoTime= Duration.ZERO;
     Duration ocoCutoffTime= Duration.ZERO;
     Integer ocoSplit =0;
+    String ocoSplitName = "";
+    
+    // The mandatory split that they did not show up at
+    Integer missedSplit;
+    // There is something odd about the times that a person should take a look at
+    Boolean needsReview = false;
+    
+    // How long before their wave they went off (negative), null if they did not
+    Duration earlyStart;
+    
+    // Sort by gun instead of chip time
+    Boolean rankByGun = false;
     
     Duration rawChipFinishTime;
     Duration rawGunFinishTime;
@@ -251,20 +263,40 @@ public class ProcessedResult implements Comparable<ProcessedResult>{
     public Integer getOCOSplit(){
         return ocoSplit;
     }
+    public String getOCOSplitName(){
+        return ocoSplitName;
+    }
+    public Integer getMissedSplit(){
+        return missedSplit;
+    }
+    public Duration getEarlyStart(){
+        return earlyStart;
+    }
+    public Boolean getNeedsReview(){
+        return needsReview;
+    }
+    /** Penalties minus bonuses. Negative if it made them faster. */
+    public Duration getAdjustment(){
+        return penaltyTime.minus(bonusTime);
+    }
+    /** The finish time that decides the place */
+    public Duration getRankTime(){
+        return rankByGun ? gunFinishTime : chipFinishTime;
+    }
     public Duration getRawChipFinishTime(){
         if (rawChipFinishTime != null) return rawChipFinishTime;
         else return chipFinishTime;
     }
     public Duration getRawGunFinishTime(){
         if (rawGunFinishTime != null) return rawGunFinishTime;
-        else return rawGunFinishTime;
+        else return gunFinishTime;
     }
     
     @Override
     public int compareTo(ProcessedResult other) {
         
         // Compare based on the following:
-        // dQ/DNF -> chipFinishTime -> split results -> start time -> full name (why not)
+        // dQ/DNF -> chip or gun finish time -> split results -> start time -> full name (why not)
 //        logger.debug("ProcessedResult.compareTo() starting " + this.participant.getBib() + " vs " + other.participant.getBib());
         // is somebody a DQ or DNF?
         if (participant.getDQ() && ! other.getParticipant().getDQ()) return 1;
@@ -280,7 +312,7 @@ public class ProcessedResult implements Comparable<ProcessedResult>{
         // Step 1: check the finish time
         if (chipFinishTime != null && other.chipFinishTime != null ) { 
             // both have finish times and they are not equal
-            return chipFinishTime.compareTo(other.chipFinishTime);
+            return getRankTime().compareTo(other.getRankTime());
         } else if (chipFinishTime == null && other.chipFinishTime != null) { // we dont have a finish yet, but they do
 //            logger.debug(participant.getBib() + " is null");
 //            logger.debug(other.participant.getBib() + " is " + other.chipFinishTime.toString());

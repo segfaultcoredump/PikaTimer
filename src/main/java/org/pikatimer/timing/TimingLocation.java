@@ -16,18 +16,15 @@
  */
 package org.pikatimer.timing;
 
-import org.pikatimer.participant.Participant;
-import org.pikatimer.participant.ParticipantDAO;
+import org.pikatimer.participant.WaveAssigner;
 import org.pikatimer.race.Race;
 import org.pikatimer.race.RaceDAO;
-import org.pikatimer.race.Wave;
 import org.pikatimer.util.HTTPServices;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import javafx.application.Platform;
 import javafx.beans.Observable;
 import javafx.beans.property.BooleanProperty;
@@ -70,15 +67,12 @@ public class TimingLocation {
    private final IntegerProperty IDProperty = new SimpleIntegerProperty();
    private final StringProperty locationName;
    private Integer autoAssignRaceID = -1;
-   private final ObjectProperty<Race> raceProperty = new SimpleObjectProperty();
    private final ObservableList<Split> associatedSplits; 
    private final ObservableList<TimingLocationInput> timingInputs; 
    private static final TimingDAO timingDAO = TimingDAO.getInstance();
    
-   private Wave autoWave;
    private final BooleanProperty isAnnouncer = new SimpleBooleanProperty(false);
-   private final BooleanProperty cookedTimeReady = new SimpleBooleanProperty(false);
-   List<TimingLocationInput> timingInputList;
+   List<TimingLocationInput> timingInputList = new ArrayList<>();
    
    private Duration filterStartDuration;
    private Duration filterEndDuration; 
@@ -128,28 +122,13 @@ public class TimingLocation {
     public void setAutoAssignRaceID(Integer id) {
         
         if (id == null) id = -1;
-        cookedTimeReady.set(false);
         autoAssignRaceID = id;
     }
     
-    public ObjectProperty<Race> autoAssignRaceProperty() {
-        synchronized(cookedTimeReady){
-            if (!cookedTimeReady.get()) {
-                cookedTimeReady.set(true);
-                if (autoAssignRaceID <0) {
-                raceProperty.setValue(null);
-                autoWave = null;
-                } else {
-                    RaceDAO.getInstance().listRaces().forEach(r -> {
-                        if (Objects.equals(r.getID(), autoAssignRaceID)) {
-                            raceProperty.setValue(r);
-                            autoWave = r.getWaves().get(0);
-                        }
-                    });
-                }
-            }
-        }
-        return raceProperty; 
+    /** Everybody seen at this location is put into this event. Null if there is none. */
+    public Race autoAssignRace() {
+        Integer raceID = autoAssignRaceID;
+        return raceID < 0 ? null : RaceDAO.getInstance().getRaceByID(raceID);
     }
 
     // We keep two lists, one observable for JavaFX, one regular for Hibernate
@@ -200,8 +179,9 @@ public class TimingLocation {
         // Move to the timing location
         timingDAO.saveCookedTime(c); 
         
-        // if we are an announcer location, announce the arrival of the bib
-        if (isAnnouncer.get()) HTTPServices.getInstance().publishEvent("ANNOUNCER", c.getBib());
+        // Announce the arrival of the bib if the location or the input says so
+        TimingLocationInput input = getInputByID(c.getTimingLocationInputId());
+        if (isAnnouncer.get() || (input != null && input.getIsAnnouncer())) HTTPServices.getInstance().publishEvent("ANNOUNCER", c.getBib());
     }
     
     /**
@@ -211,12 +191,6 @@ public class TimingLocation {
      * @return false if the time was filtered out and should be dropped
      */
     boolean prepareCookedTime(CookedTimeData c) {
-        synchronized(cookedTimeReady){
-            if (!cookedTimeReady.get()) {
-                autoAssignRaceProperty();
-            }
-        }
-        
         // Filter it
         if (!filterStartDuration.isZero() && c.getTimestamp().compareTo(filterStartDuration) < 0) {
             logger.trace("Filtering: " + c.getTimestamp() + " is less than " + filterStartDuration);
@@ -231,22 +205,8 @@ public class TimingLocation {
         c.setTimingLocationId(this.getID());
         
         // If this is an auto-assign location, do some auto-assigning
-        if (autoWave != null){
-            logger.debug("TimingLocation::cookTime autoWave is not null...");
-            Participant p = ParticipantDAO.getInstance().getParticipantByBib(c.bibProperty().getValueSafe());
-            if (p != null) {
-                BooleanProperty inRace = new SimpleBooleanProperty(false);
-                p.getWaveIDs().forEach(w -> {
-                    if (autoWave.getRace().getID().equals(RaceDAO.getInstance().getWaveByID(w).getRace().getID())) inRace.setValue(Boolean.TRUE);
-                });
-                if (!inRace.get()) {
-                    logger.debug("TimingLocation::cookTime autoWave assigning " + p.getBib() + " to " + autoWave.getWaveName() );
-
-                    p.setWaves(autoWave);
-                    ParticipantDAO.getInstance().updateParticipant(p);
-                }
-            }
-        }
+        Race autoRace = autoAssignRace();
+        if (autoRace != null) WaveAssigner.autoAssign(c.bibProperty().getValueSafe(), autoRace);
         
         return true;
     }
@@ -312,30 +272,18 @@ public class TimingLocation {
         return (TimingLocation tl) -> new Observable[]{tl.LocationNameProperty()};
     }
 
+    // Two of them are the same if they are the same row in the database. 
+    // Everything else about them can be edited while they sit in a map or a list. 
     @Override
     public int hashCode() {
-        int hash = 3;
-        hash = 17 * hash + Objects.hashCode(this.locationName);
-        hash = 17 * hash + Objects.hashCode(this.IDProperty);
-        return hash;
+        return 17; // the ID changes when it is saved for the first time
     }
 
     @Override
     public boolean equals(Object obj) {
-        if (obj == null) {
-            return false;
-        }
-        if (getClass() != obj.getClass()) {
-            return false;
-        }
-        final TimingLocation other = (TimingLocation) obj;
-        if (!Objects.equals(this.locationName.getValue(), other.locationName.getValue())) {
-            return false;
-        }
-        if (!Objects.equals(this.IDProperty.getValue(), other.IDProperty.getValue())) {
-            return false;
-        }
-        return true;
+        if (this == obj) return true;
+        return obj instanceof TimingLocation other && getID() != 0 && getID().equals(other.getID());
     }
+
 
 }

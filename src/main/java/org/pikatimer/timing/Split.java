@@ -21,8 +21,6 @@ import org.pikatimer.util.Pace;
 import org.pikatimer.util.Unit;
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.util.Objects;
-import javafx.application.Platform;
 import javafx.beans.Observable;
 import javafx.beans.property.BooleanProperty;
 import javafx.beans.property.IntegerProperty;
@@ -188,7 +186,6 @@ public class Split {
             logger.debug("splitMinTimeProperty: was :" + splitMinTimeProperty.getValue().toString());
             splitMinTime = Duration.ofNanos(c);
             splitMinTimeProperty.setValue(splitMinTime);
-            Platform.runLater(() -> {splitMinTimeProperty.setValue(splitMinTime);});
             logger.debug("splitMinTimeProperty: now :" + splitMinTimeProperty.getValue().toString());
         }
     }
@@ -272,23 +269,17 @@ public class Split {
         splitCutoffIsRelativeProperty.setValue(m);
     }        
 
+    // Two of them are the same if they are the same row in the database. 
+    // Everything else about them can be edited while they sit in a map or a list. 
     @Override
     public int hashCode() {
-        int hash = 7;
-        hash = 29 * hash + Objects.hashCode(this.race);
-        hash = 29 * hash + Objects.hashCode(this.splitLocation);
-        hash = 29 * hash + Objects.hashCode(this.splitLocationString);
-        hash = 29 * hash + Objects.hashCode(this.splitPosition);
-        hash = 29 * hash + Objects.hashCode(this.splitDistance);
-        hash = 29 * hash + Objects.hashCode(this.splitDistanceString);
-        hash = 29 * hash + Objects.hashCode(this.splitDistanceUnit);
-        hash = 29 * hash + Objects.hashCode(this.splitDistanceUnitString);
-        hash = 29 * hash + Objects.hashCode(this.splitPace);
-        hash = 29 * hash + Objects.hashCode(this.splitPaceString);
-        hash = 29 * hash + Objects.hashCode(this.splitName);
-        hash = 29 * hash + Objects.hashCode(this.splitCutoff);
-        hash = 29 * hash + Objects.hashCode(this.splitCutoffString);
-        return hash;
+        return 29; // the ID changes when it is saved for the first time
+    }
+
+    @Override
+    public boolean equals(Object obj) {
+        if (this == obj) return true;
+        return obj instanceof Split other && getID() != 0 && getID().equals(other.getID());
     }
 
     @Override
@@ -296,46 +287,5 @@ public class Split {
         return splitName.getValueSafe() ;
     }
 
-    @Override
-    public boolean equals(Object obj) {
-        if (obj == null) {
-            return false;
-        }
-        if (getClass() != obj.getClass()) {
-            return false;
-        }
-        final Split other = (Split) obj;
-        if (!Objects.equals(this.race, other.race)) {
-            return false;
-        }
-        if (!Objects.equals(this.splitLocation, other.splitLocation)) {
-            return false;
-        }
-        if (!Objects.equals(this.splitLocationString.getValue(), other.splitLocationString.getValue())) {
-            return false;
-        }
-        if (!Objects.equals(this.splitPosition.getValue(), other.splitPosition.getValue())) {
-            return false;
-        }
-        if (!Objects.equals(this.splitDistance, other.splitDistance)) {
-            return false;
-        }
-        if (this.splitDistanceUnit != other.splitDistanceUnit) {
-            return false;
-        }
-
-        if (this.splitPace != other.splitPace) {
-            return false;
-        }
-
-        if (!Objects.equals(this.splitName.getValue(), other.splitName.getValue())) {
-            return false;
-        }
-        if (!Objects.equals(this.splitCutoff, other.splitCutoff)) {
-            return false;
-        }
-
-        return true;
-    }
 
 }

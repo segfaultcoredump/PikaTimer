@@ -18,7 +18,6 @@ package org.pikatimer.timing;
 
 import org.pikatimer.event.Event;
 import org.pikatimer.util.DurationFormatter;
-import org.pikatimer.util.HTTPServices;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.LocalDate;
@@ -460,9 +459,6 @@ public class TimingLocationInput implements TimingListener{
         // Create a cooked time
         logger.trace("Stage 2 processing of raw id " + r.getID()); 
         CookedTimeData c = buildCookedTime(r);
-        
-        // if we are an announcer location, announce the arrival of the bib
-        if (isAnnouncer.get()) HTTPServices.getInstance().publishEvent("ANNOUNCER", c.getBib());
         
         // Send it up to the TimingLocation for further processing...
         logger.trace("Cooking time " + c.getBib() + " " + c.getTimestamp()); 

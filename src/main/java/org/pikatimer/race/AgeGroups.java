@@ -87,8 +87,8 @@ public class AgeGroups {
         mastersProperty.set(src.getMasters());
         customIncrementsProperty.set(src.getUseCustomIncrements());
         customNamesProperty.set(src.getUseCustomNames());
-        if (!src.customIncrementObservableList.isEmpty()){
-            src.customIncrementObservableList.forEach((i -> {
+        if (!src.ageGroupIncrementProperty().isEmpty()){
+            src.ageGroupIncrementProperty().forEach((i -> {
                 AgeGroupIncrement agi = new AgeGroupIncrement();
                 agi.setName(i.getName());
                 agi.setStartAge(i.getStartAge());
